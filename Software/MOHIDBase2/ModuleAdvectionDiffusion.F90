@@ -3934,7 +3934,7 @@ doi1:   do i = Me%WorkSize%ILB, Me%WorkSize%IUB
         
         !$OMP END PARALLEL
         
-        if (MonitorPerformance) call StopWatch ("ModuleAdvectionDiffusion", "CalcHorizontalDifFluxYY")
+        if (MonitorPerformance) call StopWatch ("ModuleAdvectionDiffusion", "CalcHorizontalDifFluxYY2")
         
         !----------------------------------------------------------------------
 
