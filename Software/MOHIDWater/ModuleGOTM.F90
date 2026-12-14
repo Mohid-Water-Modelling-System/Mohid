@@ -1118,9 +1118,14 @@
       flux(1  )=avh(1)*cde*(tkeo(1  )**1.5)/(kappa*(z0b+0.5*h(1))**2.)
       kk=tkeo(nlev-1)
       if (craig_banner) then
+         !The TKE injected by wave breaking that reaches the first interior face is attenuated by
+         !((0.5*h(nlev)+z0s)/z0s)**(-craig_m) in tkeeq; use the same attenuated flux here. Before, the full
+         !cw*u_taus**3 was used, so with z0s much smaller than the top layer the dissipation was too large,
+         !the length scale too short and the mixing at the base of the top layer too weak.
          flux(nlev-1)=cmue1(nlev-1)*sqrt(kk)*kappa*(0.5*h(nlev)+z0s)   &
                 /sig_e(nlev-1)*cde*(kk**1.5+                           &
-                1.5/kappa/cmue1(nlev-1)*sig_k*cw*u_taus**3)/           &
+                1.5/kappa/cmue1(nlev-1)*sig_k*cw*u_taus**3             &
+                *((0.5*h(nlev)+z0s)/z0s)**(-craig_m))/                 &
                       (kappa*(z0s+0.5*h(nlev))**2.)
 ! Modified by Matthias DELPEY - 17/10/2011 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
       elseif (ardhuin_etal_2010) then

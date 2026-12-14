@@ -73,7 +73,7 @@ Module ModuleGeometry
                                       GetDDecompWorkSize2D, GetDDecompParameters
 
 #ifdef _USE_MPI
-    use ModuleHorizontalGrid,   only: ReceiveSendLogicalMPI, ReceiveSendIntMinMPI
+    use ModuleHorizontalGrid,   only: ReceiveSendLogicalMPI, ReceiveSendIntMinMPI, ReceiveSendProperitiesMPI
 #endif _USE_MPI
 
     use ModuleFunctions,        only: SetMatrixValue, SetMatrixValueAllocatable,        &
@@ -256,6 +256,8 @@ Module ModuleGeometry
         real                                    :: GridMovementDump          = FillValueReal
         real                                    :: DisplacementLimit         = FillValueReal
         real                                    :: RelaxToAverageFactor      = FillValueReal
+        real                                    :: FaceSmoothTime            = 0.           !s, 0 = off
+        real                                    :: FaceSmoothThreshold       = 0.           !m
         integer                                 :: InitializationMethod      = FillValueInt
         real                                    :: Equidistant               = FillValueReal
         logical                                 :: RomsDistortion            = .false.
@@ -370,6 +372,7 @@ Module ModuleGeometry
         character(len=Pathlength)               :: InputFile                = null_str !initialization: Jauch
 
         real, dimension(:,:,:), allocatable     :: NearbyAvgVel_Z
+        real, dimension(:,:,:), allocatable     :: FaceAnomaly
         
         logical                                 :: RemoveLandBotLayersON
 
@@ -1368,6 +1371,31 @@ cd2 :                       if (BlockLayersFound) then
                                      STAT           = STATUS)
                         if (STATUS /= SUCCESS_)                         &
                             stop "GetDomainsFromFile - Geometry - ERR235"
+
+                        !Horizontal smoothing of the lagrangian face displacements (cartesian domains).
+                        !Each interior face is relaxed, with time scale FACE_SMOOTH_TIME (s), towards the mean
+                        !displacement (from the initial geometry) of the same face in the 4 neighbour columns,
+                        !only by the part of the difference that exceeds FACE_SMOOTH_THRESHOLD (m). Removes
+                        !grid-scale (2dx) ripples of the faces; 0 = off (default).
+                        call GetData(NewDomain%FaceSmoothTime,                          &
+                                     ObjEnterData, iflag,                               &
+                                     SearchType     = FromBlock,                        &
+                                     keyword        = 'FACE_SMOOTH_TIME',               &
+                                     ClientModule   = 'ModuleGeometry',                 &
+                                     Default        = 0.,                               &
+                                     STAT           = STATUS)
+                        if (STATUS /= SUCCESS_)                         &
+                            stop "GetDomainsFromFile - Geometry - ERR236"
+
+                        call GetData(NewDomain%FaceSmoothThreshold,                     &
+                                     ObjEnterData, iflag,                               &
+                                     SearchType     = FromBlock,                        &
+                                     keyword        = 'FACE_SMOOTH_THRESHOLD',          &
+                                     ClientModule   = 'ModuleGeometry',                 &
+                                     Default        = 0.,                               &
+                                     STAT           = STATUS)
+                        if (STATUS /= SUCCESS_)                         &
+                            stop "GetDomainsFromFile - Geometry - ERR237"
 
                        if (LagrangianOld_flag == 1) then
                             call GetData(DomainType,                                        &
@@ -5620,6 +5648,9 @@ do1 :           do k = UpperLayer-1, LowerLayer, -1
         enddo doi
         enddo doj
 
+        if (Domain%DomainType == Cartesian .and. Domain%FaceSmoothTime > 0.)           &
+            call SmoothLagrangianFaces(Domain, WaterPoints2D, DT_Waterlevel)
+
         !UnGets WaterPoints2D
         call UnGetHorizontalMap(Me%ObjHorizontalMap, WaterPoints2D, STAT = STAT_CALL)
         if (STAT_CALL /= SUCCESS_)                                                      &
@@ -5629,6 +5660,107 @@ do1 :           do k = UpperLayer-1, LowerLayer, -1
 !        nullify (OldSZZ)
 
     end subroutine ComputeLagrangianNew
+
+    !--------------------------------------------------------------------------
+    !Horizontal smoothing of the displacement of the lagrangian faces (SZZ - InitialSZZ) of a
+    !cartesian domain. Grid-scale ripples of the faces are not damped by the relaxation to the
+    !initial geometry (same time scale for every wavelength) nor by RELAXTOAVERAGEFACTOR (acts on
+    !the grid velocity only). Each interior face moves towards the mean displacement of the same
+    !face in the 4 neighbour columns: dA = sign(D) max(0, |D| - Threshold) DT / FaceSmoothTime,
+    !D = mean(A_neighbours) - A. The new face is kept inside the thickness limits of the two
+    !adjacent cells (faces processed from the top). With MPI the displacements are exchanged first
+    !so that the halo columns use the values of the owner domain.
+
+    subroutine SmoothLagrangianFaces(Domain, WaterPoints2D, DT_Waterlevel)
+
+        !Arguments-------------------------------------------------------------
+        type (T_Domain), pointer                :: Domain
+        integer, dimension(:, :), pointer       :: WaterPoints2D
+        real, intent(in)                        :: DT_Waterlevel
+
+        !Local-----------------------------------------------------------------
+        integer                                 :: i, j, k, n, ii, jj, ILB, IUB, JLB, JUB
+        integer                                 :: LowerLayer, UpperLayer, LowerN
+        integer, dimension(4)                   :: di = (/1, -1, 0,  0/), dj = (/0, 0, 1, -1/)
+        real                                    :: SumN, D, dA, Fac, NewSZZ, RefSZZ, Zmin, Zmax
+#ifdef _USE_MPI
+        integer                                 :: STAT_CALL
+#endif _USE_MPI
+
+        !Begin-----------------------------------------------------------------
+
+        ILB = Me%WorkSize%ILB
+        IUB = Me%WorkSize%IUB
+        JLB = Me%WorkSize%JLB
+        JUB = Me%WorkSize%JUB
+        UpperLayer = Domain%UpperLayer
+
+        if (.not. allocated(Me%FaceAnomaly)) then
+            allocate(Me%FaceAnomaly(Me%Size%ILB:Me%Size%IUB, Me%Size%JLB:Me%Size%JUB,   &
+                                    Me%Size%KLB:Me%Size%KUB))
+        endif
+        Me%FaceAnomaly = 0.
+
+        do j = JLB, JUB
+        do i = ILB, IUB
+            if (WaterPoints2D(i, j) == WaterPoint) then
+                LowerLayer = max(Domain%LowerLayer, Me%KFloor%Z(i, j))
+                do k = LowerLayer, UpperLayer - 1
+                    Me%FaceAnomaly(i, j, k) = Me%Distances%SZZ(i, j, k) - Me%Distances%InitialSZZ(i, j, k)
+                enddo
+            endif
+        enddo
+        enddo
+
+#ifdef _USE_MPI
+        call ReceiveSendProperitiesMPI(HorizontalGridID = Me%ObjHorizontalGrid,         &
+                                       Property3D       = GetPointer(Me%FaceAnomaly),   &
+                                       KLB              = Me%WorkSize%KLB,              &
+                                       KUB              = Me%WorkSize%KUB,              &
+                                       STAT             = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'SmoothLagrangianFaces - ModuleGeometry - ERR10'
+#endif _USE_MPI
+
+        Fac = min(1., DT_Waterlevel / Domain%FaceSmoothTime)
+
+        do j = JLB + 1, JUB - 1
+        do i = ILB + 1, IUB - 1
+            if (WaterPoints2D(i, j) /= WaterPoint) cycle
+            LowerLayer = max(Domain%LowerLayer, Me%KFloor%Z(i, j))
+            if (LowerLayer > UpperLayer - 1) cycle
+            do k = UpperLayer - 1, LowerLayer, -1
+                SumN = 0.; n = 0
+                do jj = 1, 4
+                    if (WaterPoints2D(i+di(jj), j+dj(jj)) /= WaterPoint) cycle
+                    LowerN = max(Domain%LowerLayer, Me%KFloor%Z(i+di(jj), j+dj(jj)))
+                    if (k < LowerN) cycle
+                    SumN = SumN + Me%FaceAnomaly(i+di(jj), j+dj(jj), k); n = n + 1
+                enddo
+                !the face starts from the (exchanged) displacement, so halo columns match the owner domain
+                RefSZZ = Me%Distances%InitialSZZ(i, j, k) + Me%FaceAnomaly(i, j, k)
+                Me%Distances%SZZ(i, j, k) = RefSZZ
+                !the face just above the bottom cell (partial cell, thickness outside the nominal
+                !table) is not smoothed
+                if (k == LowerLayer .or. n < 2) cycle
+                D      = SumN / real(n) - Me%FaceAnomaly(i, j, k)
+                dA     = sign(max(0., abs(D) - Domain%FaceSmoothThreshold), D) * Fac
+                NewSZZ = RefSZZ + dA
+                !limits of the cell above (face k+1 already final) and of the cell below (face k-1);
+                !the limits never move the face further than dA (no jumps where a cell is already
+                !outside them)
+                Zmin = max(Me%Distances%SZZ(i, j, k+1) + Domain%LayerMinThickness(k+1),             &
+                           Me%Distances%SZZ(i, j, k-1) - Domain%LayerMaxThickness(k))
+                Zmax = min(Me%Distances%SZZ(i, j, k+1) + Domain%LayerMaxThickness(k+1),             &
+                           Me%Distances%SZZ(i, j, k-1) - Domain%LayerMinThickness(k))
+                if (Zmin <= Zmax) then
+                    NewSZZ = max(Zmin, min(Zmax, NewSZZ))
+                    if (abs(NewSZZ - RefSZZ) <= abs(dA)) Me%Distances%SZZ(i, j, k) = NewSZZ
+                endif
+            enddo
+        enddo
+        enddo
+
+    end subroutine SmoothLagrangianFaces
 
     !--------------------------------------------------------------------------
     !Reads SZZ and VolumeZOld
@@ -7632,6 +7764,11 @@ cd1 :   if (ready_ .NE. OFF_ERR_) then
         if (allocated(Me%NearbyAvgVel_Z)) then
             deallocate (Me%NearbyAvgVel_Z, stat = STATUS)
             if (STATUS /= SUCCESS_) stop 'DeallocateVariables - Geometry - ERR240'            
+        endif
+
+        if (allocated(Me%FaceAnomaly)) then
+            deallocate (Me%FaceAnomaly, stat = STATUS)
+            if (STATUS /= SUCCESS_) stop 'DeallocateVariables - Geometry - ERR250'
         endif
 
 

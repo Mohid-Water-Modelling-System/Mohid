@@ -1199,8 +1199,9 @@ Module ModuleWaterProperties
     type       T_SpecificHeat
         type(T_PropertyID)                      :: ID
         logical                                 :: UseField
+        logical                                 :: FreshWater   = .false.   !UNESCO without salinity property: S = 0
         integer                                 :: Method
-        real, pointer, dimension(:,:,:)         :: Field
+        real, pointer, dimension(:,:,:)         :: Field        => null()
         real                                    :: Reference    = FillValueReal
         logical                                 :: Variable     =.false.
         type(T_Time)                            :: LastActualization
@@ -1261,6 +1262,8 @@ Module ModuleWaterProperties
     type       T_ExtSurface
         real,    pointer, dimension(:,:  )      :: Evaporation
         real,    pointer, dimension(:,:  )      :: Precipitation
+        !EWF: fluxo de agua a superficie (evaporacao + precipitacao, m3/s), do InterfaceWaterAir
+        real,    pointer, dimension(:,:  )      :: SurfaceWaterFlux     => null()
         logical                                 :: PrecipitationON
         real,    pointer, dimension(:,:  )      :: OxygenFlux
         real,    pointer, dimension(:,:  )      :: CarbonDioxideFlux
@@ -11886,6 +11889,14 @@ temp:          if (STAT_CALL == SUCCESS_)then
                 Me%SpecificHeat%UseField = .FALSE.
         end select
 
+        !The field is always allocated (with the reference value when the specific heat is constant) so that
+        !other modules (InterfaceWaterAir/COARE) use the same specific heat as the heat equation
+        if (.not. Me%SpecificHeat%UseField) then
+            allocate (Me%SpecificHeat%Field(ILB:IUB, JLB:JUB, KLB:KUB), STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_)call CloseAllAndStop ('ConstructSpecificHeat - ModuleWaterProperties - ERR03c')
+            Me%SpecificHeat%Field(:,:,:) = Me%SpecificHeat%Reference
+        endif
+
 cd3:    if(Me%SpecificHeat%UseField) then
 
             allocate (Me%SpecificHeat%Field(ILB:IUB, JLB:JUB, KLB:KUB), STAT = STAT_CALL)
@@ -11948,14 +11959,16 @@ cd2 :       if (BlockFound) then
 
             case (UNESCOState_)
 
-                !If the model is 2D the specific heat in not computed
-                if (Me%WorkSize%KUB == 1)  call CloseAllAndStop ('ConstructSpecificHeat - ModuleWaterProperties - ERR09')
-
-                !Salinidade
+                !UNESCO cp(S,T,p) (Millero et al. 1973; Fofonoff & Millard 1983), valid for 0-40 psu: the same option
+                !serves the ocean, estuaries, rivers and lakes, in 2D or 3D. Without a salinity property the water
+                !is taken as fresh (S = 0).
                 call Search_Property(PropertyX, PropertyXID = Salinity_, STAT = STAT_CALL)
-                if(STAT_CALL /= SUCCESS_) call CloseAllAndStop ('ConstructSpecificHeat - ModuleWaterProperties - ERR10')
-
-                if (PropertyX%Evolution%Variable) Me%SpecificHeat%Variable = .TRUE.
+                if(STAT_CALL == SUCCESS_) then
+                    if (PropertyX%Evolution%Variable) Me%SpecificHeat%Variable = .TRUE.
+                else
+                    Me%SpecificHeat%FreshWater = .TRUE.
+                    write(*,*) 'ConstructSpecificHeat: no salinity property, UNESCO specific heat for fresh water (S = 0)'
+                endif
 
                 !Temperatura
                 call Search_Property(PropertyX, PropertyXID = Temperature_, STAT = STAT_CALL)
@@ -20968,6 +20981,18 @@ do3:            do k = kbottom, KUB
                         SpecifHeat = Me%SpecificHeat%Reference
                     endif
 
+                    !EWF (11/12/2026): o volume do fluxo de agua a superficie (SURFACEWATERFLUX) muda o volume da
+                    !celula de topo sem levar temperatura: a adveccao-difusao "concentra" T como o sal (evaporacao
+                    !aquece, chuva arrefece, ~rho*cp*T*(E-P)). A agua evaporada sai, e a chuva entra, a temperatura
+                    !da celula: compensa-se com rho*cp*T*Q/Area (Q < 0 na evaporacao). O calor latente ja esta no
+                    !fluxo nao solar.
+                    if (k == KUB .and. associated(Me%ExtSurface%SurfaceWaterFlux)) then
+                        TopHeatFlux = TopHeatFlux + Me%Density%Field(i, j, k) * SpecifHeat           * &
+                                      Temperature%Concentration(i, j, k)                            * &
+                                      Me%ExtSurface%SurfaceWaterFlux(i, j)                          / &
+                                      Me%ExternalVar%GridCellArea(i, j)
+                    endif
+
                     !Heat evolution
                     ![Celsius]  =  [Joules / m^2 / s] * [s] / [kg/m^3] / [Joules/kg/Celsius] / [m]
                     AuxT    =   (TopHeatFlux - BottomHeatFlux)     *                    &
@@ -23240,10 +23265,14 @@ cd10:   if (CurrentTime > Me%SpecificHeat%LastActualization) then
             KLB = Me%WorkSize%KLB
             KUB = Me%WorkSize%KUB
 
-            call Search_Property(PropertyX, PropertyXID = Salinity_, STAT = STAT_CALL)
-            if (STAT_CALL/= SUCCESS_)call CloseAllAndStop ('ModifySpecificHeat - ModuleWaterProperties - ERR01.')
+            if (Me%SpecificHeat%FreshWater) then
+                nullify(S)
+            else
+                call Search_Property(PropertyX, PropertyXID = Salinity_, STAT = STAT_CALL)
+                if (STAT_CALL/= SUCCESS_)call CloseAllAndStop ('ModifySpecificHeat - ModuleWaterProperties - ERR01.')
 
-            S => PropertyX%Concentration
+                S => PropertyX%Concentration
+            endif
 
             call Search_Property(PropertyX, PropertyXID = Temperature_, STAT = STAT_CALL)
             if (STAT_CALL/= SUCCESS_) call CloseAllAndStop ('ModifySpecificHeat - ModuleWaterProperties - ERR02')
@@ -23290,7 +23319,8 @@ cd10:   if (CurrentTime > Me%SpecificHeat%LastActualization) then
                         write(*,*) 'i,j,k'
                         write(*,*) i,j,k
                         write(*,*) 'SpecificHeat,temperature,salinity'
-                        write(*,*) Me%SpecificHeat%Field(i, j, k),T(i, j, k),S(i, j, k)
+                        write(*,*) Me%SpecificHeat%Field(i, j, k),T(i, j, k)
+                        if (associated(S)) write(*,*) S(i, j, k)
                         call CloseAllAndStop ('ModifySpecificHeat - ModuleWaterProperties - ERR04')
                         !$OMP END CRITICAL (MSH1WP_ERR04)
                     end if
@@ -23341,11 +23371,11 @@ cd10:   if (CurrentTime > Me%SpecificHeat%LastActualization) then
         integer                                         :: CHUNK
         real                                            :: a, b, c
         real                                            :: cp0, cp1, cp2
-        real                                            :: p, sr
+        real                                            :: p, sr, sk, zk
         !Begin-----------------------------------------------------------------
         CHUNK = CHUNK_K(Me%WorkSize%KLB, Me%WorkSize%KUB)
 
-        !$OMP PARALLEL PRIVATE(i,j,k, p, sr, a, b, c, cp0, cp1, cp2)
+        !$OMP PARALLEL PRIVATE(i,j,k, p, sr, sk, zk, a, b, c, cp0, cp1, cp2)
         !$OMP DO SCHEDULE(DYNAMIC,CHUNK)
         do k = Me%WorkSize%KLB, Me%WorkSize%KUB
         do j = Me%WorkSize%JLB, Me%WorkSize%JUB
@@ -23353,16 +23383,24 @@ cd10:   if (CurrentTime > Me%SpecificHeat%LastActualization) then
 
             if (WaterPoints3D(i, j, k) == 1) then
 
+                !Salinity (fresh water when there is no salinity property)
+                if (associated(s)) then
+                    sk = max(s(i, j, k), 0.)
+                else
+                    sk = 0.
+                endif
+                !Depth of the cell centre below the surface (Depth = SZZ, faces, positive down; SZZ(KUB) = surface)
+                zk = max(0.5 * (Depth(i, j, k) + Depth(i, j, k-1)) - Depth(i, j, Me%WorkSize%KUB), 0.)
                 !Scale pressure in bars from depth
-                p = Depth(i, j, k)*0.100650603
-                sr = sqrt(abs(s(i, j, k)))
+                p = zk*0.100650603
+                sr = sqrt(sk)
 
                 !specific heat for p=0
                 a = (-1.38385e-3*t(i, j, k) + 0.1072763)*t(i, j, k) - 7.643575
                 b = (5.148e-5*t(i, j, k) - 4.07718e-3)*t(i, j, k) + 0.1770383
                 c = (((2.093236e-5*t(i, j, k) - 2.654387e-3)*t(i, j, k) + 0.1412855)*t(i, j, k) - 3.720283) &
                     * t(i, j, k) + 4217.4
-                cp0 = (b*sr + a)*s(i, j, k) + c
+                cp0 = (b*sr + a)*sk + c
 
                 !specific heat for s=0
                 a = (((1.7168e-8*t(i, j, k) + 2.0357e-6)*t(i, j, k) - 3.13885e-4)*t(i, j, k) + 1.45747e-2)* &
@@ -23375,11 +23413,11 @@ cd10:   if (CurrentTime > Me%SpecificHeat%LastActualization) then
                 !specific heat for s>0
                 a = (((-2.9179e-10*t(i, j, k) + 2.5941e-8)*t(i, j, k) + 9.802e-7)*t(i, j, k) - 1.28315e-4)*t(i, j, k) + 4.9247e-3
                 b = (3.122e-8*t(i, j, k) - 1.517e-6)*t(i, j, k) - 1.2331e-4
-                a = (a + b*sr)*s(i, j, k)
+                a = (a + b*sr)*sk
                 b = ((1.8448e-11*t(i, j, k)-2.3905e-9)*t(i, j, k)+1.17054e-7)*t(i, j, k)-2.9558e-6
-                b = (b+9.971e-8*sr)*s(i, j, k)
+                b = (b+9.971e-8*sr)*sk
                 c = (3.513e-13*t(i, j, k)-1.7682e-11)*t(i, j, k)+5.540e-10
-                c = (c-1.4300e-12*t(i, j, k)*sr)*s(i, j, k)
+                c = (c-1.4300e-12*t(i, j, k)*sr)*sk
                 cp2 = ((c*p + b)*p + a)*p
 
                 Me%SpecificHeat%Field(i, j, k) = cp0 + cp1 + cp2
@@ -26856,6 +26894,10 @@ cd1 :   if ((ready_ .EQ. IDLE_ERR_     ) .OR.                                 &
 
                     Me%ExtSurface%Precipitation         => Flux
 
+                case(SurfaceWaterFlux_)
+
+                    Me%ExtSurface%SurfaceWaterFlux      => Flux
+
                 case(OxygenFlux_)
 
                     Me%ExtSurface%OxygenFlux            => Flux
@@ -28300,7 +28342,7 @@ cd9 :               if (associated(PropertyX%Assimilation%Field)) then
 
                 call KillDensity
 
-                if (Me%SpecificHeat%UseField) call KillSpecificHeat
+                if (associated(Me%SpecificHeat%Field)) call KillSpecificHeat
 
                 if (Me%SolarRadiation%Exists) call KillSolarRadiation
 

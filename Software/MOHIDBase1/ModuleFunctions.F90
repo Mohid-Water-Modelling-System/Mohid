@@ -10102,16 +10102,24 @@ cd1 :   if (PhytoLightLimitationFactor .LT. 0.0) then
 
     end function SaturatedVaporPressure
 
-    real function COAREInterfaceMoistureContent(Temperature, Pressure)
+    real function COAREInterfaceMoistureContent(Temperature, Pressure, Salinity)
 
         !Arguments-------------------------------------------------------------
         real                                        :: Temperature
         real                                        :: Pressure
+        real, optional                              :: Salinity
 
         !Local-----------------------------------------------------------------
         real                                        :: es   ![mb]
+        real                                        :: SalFactor
 
-        es = 6.112 * exp(17.502 * Temperature / (Temperature + 240.97)) * 0.98 * (1.0007 + 3.46e-6 * Pressure)
+        !Reduction of the saturation vapour pressure over saline water (Raoult's law, 1 - 0.000537 S;
+        !Kraus & Businger 1994). 0.98 is the COARE value for S ~ 35; fresh water (lakes, rivers) gives 1.
+        !Without the salinity the COARE seawater value 0.98 is kept.
+        SalFactor = 0.98
+        if (present(Salinity)) SalFactor = 1.0 - 0.000537 * max(0.0, min(Salinity, 45.0))
+
+        es = 6.112 * exp(17.502 * Temperature / (Temperature + 240.97)) * SalFactor * (1.0007 + 3.46e-6 * Pressure)
 
         COAREInterfaceMoistureContent = es * 621.97 / (Pressure - 0.378 * es)
 
@@ -10127,7 +10135,9 @@ cd1 :   if (PhytoLightLimitationFactor .LT. 0.0) then
         !Local-----------------------------------------------------------------
         real                                        :: ea   ![mb]
 
-        ea = (6.112 * exp(17.502 * Temperature / (Temperature + 240.97)) * 0.98 * (1.0007 + 3.46e-6 * Pressure)) &
+        !vapour pressure of the AIR: saturation over pure water times relative humidity. The 0.98 factor (salinity)
+        !applies only at the sea surface (COAREInterfaceMoistureContent), not to the air.
+        ea = (6.112 * exp(17.502 * Temperature / (Temperature + 240.97)) * (1.0007 + 3.46e-6 * Pressure)) &
             * RelativeHumidity
 
         COAREMoistureContentAir = ea * 621.97 / (Pressure - 0.378 * ea)
@@ -11344,7 +11354,7 @@ d2:         do i=1,n-m ! we loop over the current c's and d's and update them.
                                     OpenPoints3D(i, j  , k)
 
             NumCells = 1 + (OpenPoints3D(i+1, j-1, k) + OpenPoints3D(i+1, j  , k) + OpenPoints3D(i+1, j+1, k)  + &
-                            OpenPoints3D(i  , j-1, k) + OpenPoints3D(i  , j  , k) + OpenPoints3D(i  , j+1, k)  + &
+                            OpenPoints3D(i  , j-1, k)                             + OpenPoints3D(i  , j+1, k)  + &
                             OpenPoints3D(i-1, j-1, k) + OpenPoints3D(i-1, j  , k) + OpenPoints3D(i-1, j+1, k)) * &
                             OpenPoints3D(i, j  , k)
 

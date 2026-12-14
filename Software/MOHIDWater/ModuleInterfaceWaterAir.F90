@@ -38,7 +38,8 @@ Module ModuleInterfaceWaterAir
                                           LongWaveUpward, AerationFlux, AerationFlux_CO2,       &
                                           SetMatrixValue, COAREInterfaceMoistureContent,        &
                                           LongWaveUpwardCOARE, LatentHeatOfVaporization,        &
-                                          COAREMoistureContentAir, CHUNK_J
+                                          COAREMoistureContentAir, CHUNK_J,                     &
+                                          SpecificHeatUNESCO
                                           
     use ModuleEnterData,            only: ConstructEnterData, GetData, ExtractBlockFromBuffer,  &
                                           Block_Unlock, GetOutPutTime, ReadFileName,            &
@@ -49,7 +50,8 @@ Module ModuleInterfaceWaterAir
                                           RotateVectorFieldToGrid, RotateVectorGridToField,     &
                                           GetGridCellArea, UnGetHorizontalGrid, GetXYCellZ,     &
                                           GetDDecompMPI_ID, GetDDecompON,&
-                                          GetGridOutBorderPolygon, UngetHorizontalGrid         
+                                          GetGridOutBorderPolygon, UngetHorizontalGrid,         &
+                                          GetGridLatitudeLongitude
     use ModuleHorizontalMap,        only: GetWaterPoints2D, UnGetHorizontalMap          
     use ModuleGeometry,             only: GetGeometrySize, GetGeometryDistances, UnGetGeometry
     use ModuleMap,                  only: GetWaterPoints3D, UnGetMap                   
@@ -57,7 +59,8 @@ Module ModuleInterfaceWaterAir
     use ModuleTimeSerie,            only: StartTimeSerie, WriteTimeSerie, KillTimeSerie,        &
                                           GetTimeSerieLocation, CorrectsCellsTimeSerie,         &
                                           GetNumberOfTimeSeries, TryIgnoreTimeSerie, GetTimeSerieName
-    use ModuleWaterProperties,      only: GetDensity, GetConcentration, UnGetWaterProperties,   &
+    use ModuleWaterProperties,      only: GetDensity, GetSpecificHeat, GetConcentration, UnGetWaterProperties,   &
+                                          WaterPropertyExists,                                  &
                                           GetWaterPropertiesAirOptions, SetSurfaceFlux,         &
                                           GetPropertySurfaceFlux
     use ModuleHydrodynamic,         only: GetHydrodynamicAirOptions,SetAtmosphericPressure,     &
@@ -305,6 +308,7 @@ Module ModuleInterfaceWaterAir
         real,    pointer, dimension(:,:,:)          :: WaterVelocity    => null()
         real,    pointer, dimension(:,:,:)          :: WaterDepth       => null()
         real,    pointer, dimension(:,:,:)          :: Density          => null()
+        real,    pointer, dimension(:,:,:)          :: SpecificHeat     => null()   !J/kg/K, from WaterProperties
         integer, pointer, dimension(:,:  )          :: WaterPoints2D    => null()
         integer, pointer, dimension(:,:,:)          :: WaterPoints3D    => null()
         real,    pointer, dimension(:,:  )          :: Bathymetry       => null()
@@ -457,6 +461,16 @@ Module ModuleInterfaceWaterAir
         real, pointer, dimension(:,:)               :: RainFlux                 => null()
         real, pointer, dimension(:,:)               :: LastLatentHeat           => null()
         real, pointer, dimension(:,:)               :: LastSensibleHeat         => null()
+        real, pointer, dimension(:,:)               :: LastNetLongWave          => null()
+        !COARE warm layer, per cell: local solar time of the last step [s], waiting for the first local time <= 6 h,
+        !50 W/m2 threshold crossed since local midnight
+        real,    pointer, dimension(:,:)            :: WarmLayerTimeOld         => null()
+        logical, pointer, dimension(:,:)            :: WarmLayerJump            => null()
+        logical, pointer, dimension(:,:)            :: WarmLayerJamset          => null()
+        !COARE skin temperature for validation with satellite SST (OUTPUT_SKIN_TEMPERATURE)
+        logical                                     :: OutputSkinTemperature    = .false.
+        real, pointer, dimension(:,:)               :: SkinTemperature          => null()
+        real, pointer, dimension(:,:)               :: CoolSkinDT               => null()
         real, pointer, dimension(:,:)               :: SurfaceAlbedo            => null()
         real(8), pointer, dimension(:,:)            :: Scalar2D                 => null()
         real   , pointer, dimension(:,:)            :: WindShearVelocity        => null()
@@ -874,6 +888,18 @@ i1:    if (Me%COARE) then
         if (STAT_CALL  /= SUCCESS_)                                                     &
             stop 'ConstructGlobalVariables - ModuleInterfaceWaterAir - ERR100'
 
+        !writes the COARE skin temperature (top layer + warm layer - cool skin), the warm layer and the cool skin
+        !temperature differences to the InterfaceWaterAir HDF output (needs OUTPUT_TIME)
+        call GetData(Me%OutputSkinTemperature,                                          &
+                     Me%ObjEnterData, iflag,                                            &
+                     Keyword      ='OUTPUT_SKIN_TEMPERATURE',                           &
+                     SearchType   = FromFile,                                           &
+                     ClientModule = 'ModuleInterfaceWaterAir',                          &
+                     Default      = .false.,                                            &
+                     STAT         = STAT_CALL)            
+        if (STAT_CALL  /= SUCCESS_)                                                     &
+            stop 'ConstructGlobalVariables - ModuleInterfaceWaterAir - ERR100b'
+
 
         call GetWindHeight(AtmosphereID  = Me%ObjAtmosphere,                            &
                                     Height       = Me%WindHeight,                       &
@@ -964,6 +990,24 @@ i1:    if (Me%COARE) then
         if (STAT_CALL .NE. SUCCESS_) &
             stop 'ConstructGlobalVariables - ModuleInterfaceWaterAir - ERR185'
         call SetMatrixValue(Me%LastSensibleHeat, Me%Size2D, 0.)        
+
+    allocate (Me%LastNetLongWave (Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB),            &
+              Me%WarmLayerTimeOld(Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB),            &
+              Me%WarmLayerJump   (Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB),            &
+              Me%WarmLayerJamset (Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB), STAT=STAT_CALL)
+        if (STAT_CALL .NE. SUCCESS_) &
+            stop 'ConstructGlobalVariables - ModuleInterfaceWaterAir - ERR186'
+        Me%LastNetLongWave (:,:) = 0.
+        Me%WarmLayerTimeOld(:,:) = 0.
+        Me%WarmLayerJump   (:,:) = .true.
+        Me%WarmLayerJamset (:,:) = .false.
+
+    allocate (Me%SkinTemperature(Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB),             &
+              Me%CoolSkinDT     (Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB), STAT=STAT_CALL)
+        if (STAT_CALL .NE. SUCCESS_) &
+            stop 'ConstructGlobalVariables - ModuleInterfaceWaterAir - ERR187'
+        Me%SkinTemperature(:,:) = 0.
+        Me%CoolSkinDT     (:,:) = 0.
         
         
         
@@ -3312,6 +3356,12 @@ do1 :   do while (associated(PropertyX))
                 call Search_Property(PropertyX, Evaporation_,            STAT = STAT_CALL)
                 if (STAT_CALL == SUCCESS_) call ModifyEvaporation           (PropertyX)
             endif
+
+            !EWF (11/12/2026): o fluxo de agua a superficie (evaporacao do COARE + precipitacao) era saltado com COARE
+            if(Me%IntOptions%SurfaceWaterFlux)then
+                call Search_Property(PropertyX, SurfaceWaterFlux_,       STAT = STAT_CALL)
+                if (STAT_CALL == SUCCESS_) call ModifySurfaceWaterFlux      (PropertyX)
+            endif
         
         endif
 
@@ -4209,6 +4259,7 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
         real,    dimension(:,:,:), pointer          :: WaterTemperature, WaterDensity
         !real,    dimension(:,:  ), pointer          :: SolarRadiation
         real                                        :: CheckNightTime, WaterTemperatureDepth
+        real,    dimension(:,:  ), pointer          :: GridLongitude
         real                                        :: Year, Month, Day, Hour, Minute, Second
         Integer, dimension(6    )                   :: AuxTimeInstant
         integer                                     :: ILB, IUB, JLB, JUB, KUB, i, j, CHUNK
@@ -4238,11 +4289,14 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
         call GetDensity(Me%ObjWaterProperties, Me%ExtWater%Density,                  &
                         Me%ExternalVar%Now,  STAT = STAT_CALL)       
         if (STAT_CALL /= SUCCESS_)stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR04'
+
+        !Specific heat of the water (same as WaterProperties: constant REFERENCE_SPECIFICHEAT or UNESCO cp(S,T,p))
+        call GetSpecificHeat(Me%ObjWaterProperties, Me%ExtWater%SpecificHeat, Me%ExternalVar%Now, STAT = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_)stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR04b'
         
         
         Me%WarmingAboveWaterTemp = 0.0
         
-        call SetDate(Me%LastTimeInstant, 0, 0, 0, 0, 0, 0)
         
 !................   Shorten Variables   ..............................................
         WaterDensity        => Me%ExtWater%Density
@@ -4264,50 +4318,26 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
         !$OMP END DO
         !$OMP END PARALLEL
         
-!......................   warm layer..................................................
-        
+!......................   warm layer (COARE 3.0)  .....................................
+        !As in the reference COARE 3.0 code (Fairall et al. 1996, JGR 101, 1295-1308), per cell and in LOCAL SOLAR TIME
+        !(UTC + longitude/15 h): the integration starts at the first local time <= 6 h, then runs all day and the
+        !accumulated heat and momentum are reset at local midnight. The previous version only integrated between
+        !00 and 06 h UTC and never reset, so the warm layer stayed at zero wherever 00-06 UTC is night.
         if (Me%Jwarm) Then
-        
-            if (.not. Me%Jump)then
-            
-                call ExtractDate(Me%ExternalVar%Now,                         &
-                                    Year = Year, Month  = Month,  Day    = Day, &
-                                    Hour = Hour, Minute = Minute, Second = Second)
 
-                AuxTimeInstant(1) = int(Year  )
-                AuxTimeInstant(2) = int(Month )
-                AuxTimeInstant(3) = int(Day   )
-                AuxTimeInstant(4) = int(Hour  )
-                AuxTimeInstant(5) = int(Minute)
-                AuxTimeInstant(6) = int(Second)            
-         
-                CheckNightTime = AuxTimeInstant(4)*3600.0 + AuxTimeInstant(5)*60.0 + AuxTimeInstant(6)
-            
-                if ((CheckNightTime .ge. 0.0) .and. (CheckNightTime .le. 21600.0)) Then  !checks if time is between 0-6h
-                                                                                         !for warm layer existence and checks if first time through.
-                
-                        if(Me%ExternalVar%Now .lt. Me%LastTimeInstant) Then !restarts some constants and does not compute warm layer
-                                
-                            !restart variables
-                            call SetMatrixValue(Me%Fxp, Me%Size2D, 0.5)
-                            call SetMatrixValue(Me%WarmLayerThickness, Me%Size2D, 19.)
-                            call SetMatrixValue(Me%Tau_ac, Me%Size2D, 0.)
-                            call SetMatrixValue(Me%AccumulatedEnergy, Me%Size2D, 0.)
-                            call SetMatrixValue(Me%WarmLayerTempDiff, Me%Size2D, 0.)
-                        
-                        else
-                
-                            call ComputeWarmLayer (PropNetLongWaveRadiation, PropUpLongWaveRadiation,           &
-                                                   PropDownLongWaveRadiation, PropSurfaceRadiation, WaterDensity)
-                    
-                        endif
+            call ExtractDate(Me%ExternalVar%Now,                         &
+                                Year = Year, Month  = Month,  Day    = Day, &
+                                Hour = Hour, Minute = Minute, Second = Second)
+            CheckNightTime = Hour * 3600.0 + Minute * 60.0 + Second       !UTC time of day [s]
 
-                endif
-            
-            endif
-            
-            Me%Jump = .false.
-            
+            call GetGridLatitudeLongitude(Me%ObjHorizontalGrid, GridLongitude = GridLongitude, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR10'
+
+            call ComputeWarmLayer (PropSurfaceRadiation, WaterDensity, CheckNightTime, GridLongitude)
+
+            call UnGetHorizontalGrid(Me%ObjHorizontalGrid, GridLongitude, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR11'
+
         endif  !end warm layer calculation
         
 !...................do cycle for surface temperature calculation.........................
@@ -4354,6 +4384,9 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
         call UnGetWaterProperties(Me%ObjWaterProperties, Me%ExtWater%Density, STAT = STAT_CALL)
         if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR07'
 
+        call UnGetWaterProperties(Me%ObjWaterProperties, Me%ExtWater%SpecificHeat, STAT = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR07b'
+
         !call UnGetAtmosphere(Me%ObjAtmosphere, SolarRadiation, STAT = STAT_CALL)
         !if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREHeatBudget - ModuleInterfaceWaterAir - ERR08'
         
@@ -4362,134 +4395,119 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
     
     end subroutine ComputeCOAREHeatBudget
     
-    subroutine ComputeWarmLayer (PropNetLongWaveRadiation, PropUpLongWaveRadiation,           &
-                                 PropDownLongWaveRadiation, PropSurfaceRadiation, WaterDensity)
+    subroutine ComputeWarmLayer (PropSurfaceRadiation, WaterDensity, TimeOfDayUTC, GridLongitude)
     
         !Arguments-------------------------------------------------------------
-        type(T_Property), pointer                   :: PropNetLongWaveRadiation
-        type(T_Property), pointer                   :: PropUpLongWaveRadiation
-        type(T_Property), pointer                   :: PropDownLongWaveRadiation
-        type(T_Property), pointer                   :: PropSurfaceRadiation
-    
-        !External--------------------------------------------------------------
-        integer                                     :: STAT_CALL
+        type(T_Property), pointer                       :: PropSurfaceRadiation
+        real,    dimension(:,:,:), pointer              :: WaterDensity
+        real, intent(IN)                                :: TimeOfDayUTC
+        real,    dimension(:,:  ), pointer              :: GridLongitude
 
         !Local-----------------------------------------------------------------
-        real,    dimension(:,:,:), pointer              :: WaterDensity
         real                                            :: RichNumb, Ctd1, Ctd2, TotalSurfaceHeatLoss, TotalHeatAbsorbed 
-        real                                            :: ModelDT, Cpw, TotalEnergyAbsorbed
+        real                                            :: Cpw, TotalEnergyAbsorbed, NewTime, DTime
         integer                                         :: ILB, IUB, JLB, JUB, KUB, i, j, n, CHUNK
         !Begin-----------------------------------------------------------------
-           
-        call GetComputeTimeStep(Me%ObjTime, ModelDT, STAT = STAT_CALL)
-        if (STAT_CALL .NE. SUCCESS_)                                                 &
-            stop 'Subroutine ComputeWarmLayer - ModuleInterfaceWaterAir - ERR02'
         
-        !Size SurfaceTemperature
         ILB   = Me%WorkSize2D%ILB
         JLB   = Me%WorkSize2D%JLB
         IUB   = Me%WorkSize2D%IUB
         JUB   = Me%WorkSize2D%JUB
         KUB   = Me%WorkSize3D%KUB
-        Cpw   = 4000.0 ! J/Kg.K
+        !Cpw: specific heat of the top layer (WaterProperties), set in the loop
         RichNumb  = 0.65
         
         CHUNK = CHUNK_J(JLB, JUB)
-        !$OMP PARALLEL PRIVATE(i,j, Ctd1, Ctd2, TotalSurfaceHeatLoss, TotalHeatAbsorbed, TotalEnergyAbsorbed)
+        !$OMP PARALLEL PRIVATE(i,j,n,Cpw,Ctd1,Ctd2,TotalSurfaceHeatLoss,TotalHeatAbsorbed,TotalEnergyAbsorbed,NewTime,DTime)
         !$OMP DO SCHEDULE(DYNAMIC,CHUNK)            
         do j = JLB, JUB
         do i = ILB, IUB
         
-            if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
-               
+            if (Me%ExtWater%WaterPoints2D(i, j) /= WaterPoint) cycle
+
+            !local solar time of day [s]
+            NewTime = modulo(TimeOfDayUTC + GridLongitude(i, j) * 240.0, 86400.0)
+
+            if (Me%WarmLayerJump(i, j)) then
+                !wait for the first local time <= 6 h (no heating since local midnight), then start from zero
+                if (NewTime .gt. 21600.0) cycle
+                Me%WarmLayerJump(i, j) = .false.
+                DTime = -1.0
+            else
+                DTime = NewTime - Me%WarmLayerTimeOld(i, j)
+            endif
+
+            if (DTime .lt. 0.0) then
+                !local midnight (or first step): reset the warm layer
+                Me%Fxp              (i, j) = 0.5
+                Me%WarmLayerThickness(i, j) = 19.
+                Me%Tau_ac           (i, j) = 0.
+                Me%AccumulatedEnergy(i, j) = 0.
+                Me%WarmLayerTempDiff(i, j) = 0.
+                Me%WarmLayerJamset  (i, j) = .false.
+            else
+
                 Me%Al(i, j) = 2.1e-5 * (Me%SurfaceTemperature(i,j) + 3.2)**0.79    !Thermal expansion coefficient (1/k)
+                Cpw         = Me%ExtWater%SpecificHeat(i, j, KUB)
               
 !***************   set warm layer constants  **************
-                   
-
-!                                  (kJ/kg.K)   / ((1/k) *    (m/s^2)*    (kg/m^3)        
-                Ctd1 = sqrt(2 * RichNumb * Cpw/ (Me%Al(i, j) * 9.8 * WaterDensity(i, j, KUB)))
                 !Factor in warm layer thickness equation - IN PAPER: "cool-skin and warm-layer effects on sea surface temperature"
-                    
-!                                     (1/k) * m/s^2  /                (kg/m^3))               / (kJ/kg.K)
+                Ctd1 = sqrt(2 * RichNumb * Cpw/ (Me%Al(i, j) * 9.8 * WaterDensity(i, j, KUB)))
+                !Factor in warm layer temperature difference equation
                 Ctd2    = sqrt(2 * Me%Al(i, j) * 9.8 / (RichNumb * WaterDensity(i, j, KUB))) / (Cpw**1.5)
-                !Factor in warm layer temperature difference equation  - IN PAPER: "cool-skin and warm-layer effects on sea surface temperature"
                     
-                PropUpLongWaveRadiation%Field(i, j)  = LongWaveUpwardCOARE(Me%SurfaceTemperature(i, j), Me%Jcool)
-                    
-                PropNetLongWaveRadiation%Field(i, j) = PropDownLongWaveRadiation%Field(i, j) + PropUpLongWaveRadiation%Field(i, j)
-                                 
-                TotalSurfaceHeatLoss  = -PropNetLongWaveRadiation%Field(i, j) - Me%LastSensibleHeat(i, j) - &
+                !total cooling at surface (W/m2): net long wave, sensible, latent and rain heat fluxes of the
+                !previous time step (positive into the water)
+                TotalSurfaceHeatLoss  = -Me%LastNetLongWave(i, j) - Me%LastSensibleHeat(i, j) - &
                                         Me%LastLatentHeat(i, j) - Me%RainFlux(i, j) 
-                
-                !total cooling at surface (w/m^2) RainFlux, latent and 
-                !sensible heat are the ones calculated in the previous timestep
 
+                !total heat absorbed in the warm layer (W/m2)
                 TotalHeatAbsorbed  = Me%Fxp(i, j) * PropSurfaceRadiation%Field(i, j) - TotalSurfaceHeatLoss
-                !total heat abs in warm layer (w/m2)                    
                     
-                if (TotalHeatAbsorbed .LT. 50 .and. .not. Me%EnergyThreshold) then !check for threshold       
+                if (TotalHeatAbsorbed .ge. 50. .or. Me%WarmLayerJamset(i, j)) then
+                    Me%WarmLayerJamset(i, j) = .true.    !threshold crossed today
+
+                    !momentum integral (previous wind stress)
+                    Me%Tau_ac(i, j) = Me%Tau_ac(i, j) + max(0.002, Me%Tau(i, j)) * DTime
                     
-                else
-                    Me%EnergyThreshold = .true.    !indicates threshold crossed  ! dúvida
-!                                                               Previous windstress                                                                     
-                    Me%Tau_ac(i, j) = Me%Tau_ac(i, j) + max(0.002, Me%Tau(i, j)) * ModelDT   !momentum integral
-                    
-                    !          J/m2           +         (W/m2)    *    s
-                    if ((Me%AccumulatedEnergy(i, j) + TotalHeatAbsorbed * ModelDT) .GT. 0) then  
-                        !check threshold for warm layer existence.
-                        !AccumulatedEnergy in the amount of energy stored, integrated over time
-                        
+                    if ((Me%AccumulatedEnergy(i, j) + TotalHeatAbsorbed * DTime) .GT. 0) then  
 !..........................................  loop 5 times for fxp  ...............................................
-                        
                         do n = 1,5
-                        
-                        Me%Fxp(i, j) = 1.0 - (0.28 * 0.014 * (1 - exp(-Me%WarmLayerThickness(i, j) / 0.014)) + 0.27 * 0.357 * &
-                                       (1 - exp(-Me%WarmLayerThickness(i, j) / 0.357)) + 0.45 * 12.82 *                       &
-                                       (1 - exp(-Me%WarmLayerThickness(i, j) / 12.82))) / Me%WarmLayerThickness(i, j)
-                        
-!                       Where fxp is the average fraction of the solar radiation absorbed in the trapping layer
-                        
-                       ! J/m2               = (                     W/m2                      ) * s
-                        TotalEnergyAbsorbed = (Me%Fxp(i, j) * PropSurfaceRadiation%Field(i, j) - TotalSurfaceHeatLoss) * ModelDT
-                        
-                                    !J/m2                      + J/m2
-                                if (Me%AccumulatedEnergy(i, j) + TotalEnergyAbsorbed .GT. 0) then
-                                    Me%WarmLayerThickness(i, j) = min(19.0, Ctd1 * Me%Tau_ac(i, j) /  &
-                                                                  sqrt(Me%AccumulatedEnergy(i, j) + TotalEnergyAbsorbed)) 
-                                endif
-                                
+                            !fxp: average fraction of the solar radiation absorbed in the trapping layer
+                            Me%Fxp(i, j) = 1.0 - (0.28 * 0.014 * (1 - exp(-Me%WarmLayerThickness(i, j) / 0.014)) + 0.27 * 0.357 * &
+                                           (1 - exp(-Me%WarmLayerThickness(i, j) / 0.357)) + 0.45 * 12.82 *                       &
+                                           (1 - exp(-Me%WarmLayerThickness(i, j) / 12.82))) / Me%WarmLayerThickness(i, j)
+                            ! J/m2
+                            TotalEnergyAbsorbed = (Me%Fxp(i, j) * PropSurfaceRadiation%Field(i, j) - TotalSurfaceHeatLoss) * DTime
+                            if (Me%AccumulatedEnergy(i, j) + TotalEnergyAbsorbed .GT. 0) then
+                                Me%WarmLayerThickness(i, j) = min(19.0, Ctd1 * Me%Tau_ac(i, j) /  &
+                                                              sqrt(Me%AccumulatedEnergy(i, j) + TotalEnergyAbsorbed)) 
+                            endif
                         enddo
-!..........................................  end loop for fxp  ...............................................
-                        
                     else    !warm layer wiped out
-                        
-                            Me%Fxp(i, j)                     = 0.75 
-                            Me%WarmLayerThickness(i, j)      = 19.0 
-                            TotalEnergyAbsorbed              = (Me%Fxp(i, j) *                                            &
-                                                               PropSurfaceRadiation%Field(i, j) - TotalSurfaceHeatLoss) * &
-                                                               ModelDT 
-                            
-                    endif !   end sign check on AccumulatedEnergy
+                        Me%Fxp(i, j)                = 0.75 
+                        Me%WarmLayerThickness(i, j) = 19.0 
+                        TotalEnergyAbsorbed         = (Me%Fxp(i, j) * PropSurfaceRadiation%Field(i, j) - TotalSurfaceHeatLoss) * DTime
+                    endif
                   
-                            Me%AccumulatedEnergy(i, j) = Me%AccumulatedEnergy(i, j) + TotalEnergyAbsorbed  !heat integral
+                    Me%AccumulatedEnergy(i, j) = Me%AccumulatedEnergy(i, j) + TotalEnergyAbsorbed  !heat integral
                             
 !...........................       compute dt_warm     ..........................................................
-                            
                     if (Me%AccumulatedEnergy(i, j) .GT. 0.0) then
                         Me%WarmLayerTempDiff(i, j) = Ctd2 * (Me%AccumulatedEnergy(i, j))**1.5 / Me%Tau_ac(i, j) 
                     else 
                         Me%WarmLayerTempDiff(i, j) = 0.0 
                     endif 
-                        
                 endif ! end threshold check
+            endif
+
+            Me%WarmLayerTimeOld(i, j) = NewTime
               
-            endif ! end check for waterpoint
         enddo
         enddo
         !$OMP END DO
         !$OMP END PARALLEL
-        
+
     end subroutine ComputeWarmLayer
     
     subroutine ComputeCOAREsurfacefluxes(PropLatentHeat, PropSensibleHeat, PropNetLongWaveRadiation, PropUpLongWaveRadiation, &
@@ -4511,9 +4529,15 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
 
         !Local-----------------------------------------------------------------
         real,    dimension(:,:), pointer            :: AirTemperature, RelativeHumidity, Precipitation, PBLHeight
+        real,    dimension(:,:  ), pointer          :: PressureField
+        real                                        :: DownLWAbsorbed
+        logical                                     :: PressureFromAtm
+        real,    dimension(:,:,:), pointer          :: SurfSalinity
+        logical                                     :: SalinityExists
         real,    dimension(:,:,:), pointer          :: WaterDensity
         real,    dimension(:,:  ), pointer          :: UWIND, VWIND
         real                                        :: P, Rgas, Grav, Cpa, Cpw, Visw, Charn, CoolSkinThickness, COAREWindVelocity
+        real                                        :: CpRain, BeSal
         real                                        :: CoolSkinTempDepression, LatHeatVap, DeltaSatVapPressCorr, Bigc, AirDensity
         real                                        :: DeltaTempInterface, WetBulbFactor, WindVelocity
         real                                        :: Visa, ScailingTemperaturePar
@@ -4553,13 +4577,46 @@ i3:         if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
         if (STAT_CALL /= SUCCESS_)stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR04'
         
         
+        !Atmospheric pressure [Pa] from the atmosphere module if present (any source: GFS, ERA5, WRF...),
+        !otherwise the COARE default of 1008 hPa
+        PressureFromAtm = .false.
+        if (AtmospherePropertyExists(Me%ObjAtmosphere, AtmosphericPressure_)) then
+            call GetAtmosphereProperty(AtmosphereID = Me%ObjAtmosphere, Scalar = PressureField, &
+                                       ID = AtmosphericPressure_, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR04a'
+            PressureFromAtm = .true.
+        elseif (AtmospherePropertyExists(Me%ObjAtmosphere, MeanSeaLevelPressure_)) then
+            call GetAtmosphereProperty(AtmosphereID = Me%ObjAtmosphere, Scalar = PressureField, &
+                                       ID = MeanSeaLevelPressure_, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR04b'
+            PressureFromAtm = .true.
+        endif
+
+        !Salinity of the top layer for the saturation humidity at the surface (fresh water: no reduction).
+        !Without a salinity property the COARE seawater factor 0.98 is used.
+        SalinityExists = WaterPropertyExists(Me%ObjWaterProperties, Salinity_, STAT = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR04c'
+        if (SalinityExists) then
+            call GetConcentration(WaterPropertiesID = Me%ObjWaterProperties, ConcentrationX = SurfSalinity, &
+                                  PropertyXIDNumber = Salinity_, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR04d'
+        endif
+
+        !Fraction of the downward long wave absorbed by the sea (1 - reflectance, as in COARE: 0.97 Rl). The
+        !MOHID empirical formula (LongWaveDownward) already includes it; incident fluxes read from file do not.
+        if (PropDownLongWaveRadiation%ID%SolutionFromFile) then
+            DownLWAbsorbed = 0.97
+        else
+            DownLWAbsorbed = 1.0
+        endif
+
         Rgas    = 287.1    ! J/kg/K
         Grav    = 9.8      ! m/s2
         Cpa     = 1004.67     ! J/Kg.K
-        Cpw     = 4000.0        ! J/Kg.K
+        Cpw     = 4000.0        ! J/Kg.K (COARE seawater value; replaced below by the top-layer specific heat)
         Visw    = 1e-6       ! kinematic viscosity of sea-water [m^2/s]
         Tcw     = 0.6         ! thermal conductivity of sea-water [W/m/K]
-        P       = 1008.0     ! Atmospheric pressure
+        P       = 1008.0     ! Atmospheric pressure [hPa], default
         Charn   = 0.011
         
         IUB = Me%WorkSize2D%IUB
@@ -4577,19 +4634,39 @@ do1: do j = JLB, JUB
 do2: do i = ILB, IUB
             
 i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
-            
+
+            !Specific heat of the water (top layer) and of the rain (fresh water at the surface temperature)
+            Cpw    = Me%ExtWater%SpecificHeat(i, j, KUB)
+            CpRain = SpecificHeatUNESCO(0.0, Me%SurfaceTemperature(i, j), 0.0)
+            !Salinity term of the cool-skin buoyancy flux, beta*S (COARE: 0.026 for S ~ 35; 0 for fresh water).
+            !Without a salinity property the COARE seawater value is kept.
+            BeSal  = 0.026
+            if (SalinityExists) BeSal = 0.026 * max(0.0, SurfSalinity(i, j, KUB)) / 35.0
+
             !Calculates wind^2
             WindVelocity                         = sqrt(UWIND(i, j)**2. + VWIND(i, j)**2.)            
+            
+            !Atmospheric pressure [hPa] (Pa -> hPa; default kept for missing or unrealistic values)
+            P = 1008.0
+            if (PressureFromAtm) then
+                if (PressureField(i, j) > 85000. .and. PressureField(i, j) < 110000.) P = PressureField(i, j) / 100.
+            endif
             
             LatHeatVap                           = LatentHeatOfVaporization (Me%SurfaceTemperature(i, j))
             
             MoistureContentAir                   = COAREMoistureContentAir (AirTemperature(i, j), P, RelativeHumidity(i, j)) / 1000.
             
-            InterfaceMoistureContent             = COAREInterfaceMoistureContent (Me%SurfaceTemperature(i, j), P) / 1000.
+            if (SalinityExists) then
+                InterfaceMoistureContent         = COAREInterfaceMoistureContent (Me%SurfaceTemperature(i, j), P,  &
+                                                                                  SurfSalinity(i, j, KUB)) / 1000.
+            else
+                InterfaceMoistureContent         = COAREInterfaceMoistureContent (Me%SurfaceTemperature(i, j), P) / 1000.
+            endif
 
             PropUpLongWaveRadiation%Field(i, j)  = LongWaveUpwardCOARE (Me%SurfaceTemperature(i, j), Me%Jcool)
                     
-            PropNetLongWaveRadiation%Field(i, j) = PropDownLongWaveRadiation%Field(i, j) + PropUpLongWaveRadiation%Field(i, j) 
+            PropNetLongWaveRadiation%Field(i, j) = DownLWAbsorbed * PropDownLongWaveRadiation%Field(i, j) +           &
+                                                   PropUpLongWaveRadiation%Field(i, j) 
 
 
         !*************  air constants ************
@@ -4618,6 +4695,9 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
                             CoolSkinTempDepression, ScailingVelocityPar, ScailingTemperaturePar, ScailingMoisturePar,     &
                             CoolSkinThickness, PBLHeight, Nits, i, j)
              
+           !Charnock reset in every cell (before, a value raised for wind > 10 m/s leaked into the next cells of the
+           !loop, so results depended on the loop order and on the MPI decomposition)
+           Charn = 0.011
            if (COAREWindVelocity .GT. 10.0) then
                
               Charn = 0.011 + (COAREWindVelocity - 10.0) / (18.0 - 10.0) * (0.018 - 0.011) 
@@ -4631,11 +4711,12 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
            endif 
            
            call BulkLoop(PropLatentHeat, PropSensibleHeat, PropNetLongWaveRadiation, PropSurfaceRadiation,  &
+                         PropUpLongWaveRadiation, PropDownLongWaveRadiation, DownLWAbsorbed,                &
                          AirTemperature, WaterDensity, DeltaTempInterface, ScailingTemperaturePar, Charn,   &
                          ScailingMoisturePar, DeltaSatVapPress, CoolSkinTempDepression, AirDensity, Visa,   &
                          CoolSkinHumDepression, CoolSkinThickness, Bigc, LatHeatVap, ScailingVelocityPar,   &
                          COAREWindVelocity, DeltaSatVapPressCorr, MoistureContentAir, WindVelocity,         &
-                         PBLHeight, i, j, KUB, Nits)
+                         PBLHeight, i, j, KUB, Nits, BeSal)
            
 
             Me%Tau(i, j)             = AirDensity * ScailingVelocityPar**2.0 * WindVelocity / COAREWindVelocity  
@@ -4645,6 +4726,12 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
             
             Me%LastLatentHeat(i, j)  = PropLatentHeat%Field(i, j)
             
+            Me%LastNetLongWave(i, j) = PropNetLongWaveRadiation%Field(i, j)
+            
+            !skin temperature = top layer + warm layer (already in SurfaceTemperature) - cool skin
+            Me%CoolSkinDT     (i, j) = CoolSkinTempDepression * Me%Jcool
+            Me%SkinTemperature(i, j) = Me%SurfaceTemperature(i, j) - Me%CoolSkinDT(i, j)
+            
             WetBulbFactor            = 1.0 /                                                    &
                                        (1.0 + (DeltaSatVapPressCorr * LatHeatVap *              &
                                        WaterVapourDiffusivity(AirTemperature(i, j))) /          &
@@ -4653,7 +4740,7 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
             !Precipitation is converted in the beginning to m3/s , 
             !so here it is converted back to mm/h
             Me%RainFlux(i, j)        = -1. * (Precipitation(i, j) * (1000 / Me%ExternalVar%GridCellArea(i, j)) *   &
-                                       WetBulbFactor * Cpw * ((Me%SurfaceTemperature(i,j) - AirTemperature(i, j) - &
+                                       WetBulbFactor * CpRain * ((Me%SurfaceTemperature(i,j) - AirTemperature(i, j) - &
                                        CoolSkinTempDepression * Me%Jcool) + (InterfaceMoistureContent -            &
                                        MoistureContentAir - CoolSkinHumDepression * Me%Jcool) * LatHeatVap / Cpa))
             
@@ -4678,6 +4765,16 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
         
         call UnGetAtmosphere(Me%ObjAtmosphere, PBLHeight, STAT = STAT_CALL)
         if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR08'
+        
+        if (PressureFromAtm) then
+            call UnGetAtmosphere(Me%ObjAtmosphere, PressureField, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR09'
+        endif
+
+        if (SalinityExists) then
+            call UnGetWaterProperties(Me%ObjWaterProperties, SurfSalinity, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Subroutine ComputeCOAREsurfacefluxes - ModuleInterfaceWaterAir - ERR10'
+        endif
         
         nullify (AirTemperature)
         nullify (RelativeHumidity)
@@ -4775,11 +4872,12 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
     end subroutine FirstGuess
                           
     subroutine BulkLoop(PropLatentHeat, PropSensibleHeat, PropNetLongWaveRadiation, PropSurfaceRadiation,  &
+                        PropUpLongWaveRadiation, PropDownLongWaveRadiation, DownLWAbsorbed,                &
                         AirTemperature, WaterDensity, DeltaTempInterface, ScailingTemperaturePar, Charn,   &
                         ScailingMoisturePar, DeltaSatVapPress, CoolSkinTempDepression, AirDensity, Visa,   &
                         CoolSkinHumDepression, CoolSkinThickness, Bigc, LatHeatVap, ScailingVelocityPar,   &
                         COAREWindVelocity, DeltaSatVapPressCorr, MoistureContentAir, WindVelocity,         &
-                        PBLHeight, i, j, KUB, Nits)
+                        PBLHeight, i, j, KUB, Nits, BeSal)
 
         !Arguments-------------------------------------------------------------
     
@@ -4787,11 +4885,15 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
         type(T_Property), pointer               :: PropSensibleHeat
         type(T_Property), pointer               :: PropNetLongWaveRadiation
         type(T_Property), pointer               :: PropSurfaceRadiation        
+        type(T_Property), pointer               :: PropUpLongWaveRadiation
+        type(T_Property), pointer               :: PropDownLongWaveRadiation
+        real, intent(IN)                        :: DownLWAbsorbed
 
         !Local-----------------------------------------------------------------
         real,    dimension(:,:), pointer        :: AirTemperature, PBLHeight
         real,    dimension(:,:,:), pointer      :: WaterDensity
         real                                    :: Be, Visw, Grav, Von, Cpw, Tcw, Cpa, Fdg, Beta, HeatLossWithoutRainFlux
+        real, intent(IN)                        :: BeSal
         real                                    :: FracSolarRadAbs, MoistureRoughnessLgt, MOLength, RoughnessReynolds
         real                                    :: StabilityParameter, SurfaceBuoyancyFlux, TemperatureRoughnessLgt
         real                                    :: TotalCoolingSurface, SaundersCoeff
@@ -4806,12 +4908,12 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
         
         !Begin-----------------------------------------------------------------
            Beta = 1.2
-           Be   = 0.026     ! salinity expansion coeff
+           Be   = BeSal     ! salinity expansion coeff beta*S (0.026 for S ~ 35)
            Visw = 1e-6      ! kinematic viscosity of sea-water [m^2/s]
            Grav = 9.8
            Von  = 0.4       ! von karman constant
            Cpa  = 1004.67   ! J/Kg.K
-           Cpw  = 4000.0    ! J/Kg.K
+           Cpw  = Me%ExtWater%SpecificHeat(i, j, KUB)    ! J/Kg.K (top layer, from WaterProperties)
            Visw = 1e-6      ! kinematic viscosity of sea-water [m^2/s]
            Tcw  = 0.6       ! thermal conductivity of sea-water [W/m/K]
            Fdg  = 1.0       ! Fairall LKB roughness Reynolds number to Von Karman
@@ -4893,6 +4995,14 @@ i1:     if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint) then
      
             CoolSkinTempDepression    = TotalCoolingSurface * CoolSkinThickness / Tcw   
             CoolSkinHumDepression     = DeltaSatVapPressCorr * CoolSkinTempDepression 
+            
+            !upward long wave from the skin temperature with the computed cool skin (the first guess uses 0.3 K)
+            if (Me%Jcool > 0.) then
+                PropUpLongWaveRadiation%Field(i, j)  = - 0.97 * 5.67e-8 *                                          &
+                                                       (Me%SurfaceTemperature(i, j) - CoolSkinTempDepression + 273.16)**4.0
+                PropNetLongWaveRadiation%Field(i, j) = DownLWAbsorbed * PropDownLongWaveRadiation%Field(i, j) +     &
+                                                       PropUpLongWaveRadiation%Field(i, j)
+            endif
    
            enddo !bulk iter loop    
     
@@ -6203,6 +6313,20 @@ PropX:          do while (associated(PropertyX))
 
             enddo PropX
 
+            if (Me%COARE .and. Me%OutputSkinTemperature) then
+                call HDF5WriteData  (Me%ObjHDF5, "/Results/skin temperature", "skin temperature", "ºC", &
+                                     Array2D = Me%SkinTemperature, OutputNumber = OutPutNumber, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR10a'
+                call HDF5WriteData  (Me%ObjHDF5, "/Results/warm layer dT", "warm layer dT", "ºC",       &
+                                     Array2D = Me%WarmLayerTempDiff, OutputNumber = OutPutNumber, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR10b'
+                call HDF5WriteData  (Me%ObjHDF5, "/Results/cool skin dT", "cool skin dT", "ºC",         &
+                                     Array2D = Me%CoolSkinDT, OutputNumber = OutPutNumber, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR10c'
+                call HDF5FlushMemory (Me%ObjHDF5, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR10d'
+            endif
+
             Me%OutPut%NextOutPut = Me%OutPut%NextOutPut + 1
 
 
@@ -6363,6 +6487,16 @@ PropX:          do while (associated(PropertyX))
                                          STAT = STAT_CALL)
                 if (STAT_CALL /= SUCCESS_) &
                     stop 'SetSubModulesModifier - ModuleInterfaceWaterAir - ERR70'
+
+                !EWF: o WaterProperties precisa do fluxo para a temperatura da agua evaporada/precipitada
+                if (Me%ObjWaterProperties /= 0) then
+                    call SetSurfaceFlux(Me%ObjWaterProperties,                &
+                                        SurfaceWaterFlux_,                    &
+                                        PropertyX%Field,                      &
+                                        STAT = STAT_CALL)
+                    if (STAT_CALL /= SUCCESS_) &
+                        stop 'SetSubModulesModifier - ModuleInterfaceWaterAir - ERR71'
+                endif
                     
                 if (Me%ExtOptions%Precipitation) then
                     
@@ -6815,6 +6949,36 @@ cd1 :   if (ready_ .NE. OFF_ERR_) then
                     if (STAT_CALL .NE. SUCCESS_) &
                         stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR270'
                     nullify(Me%LastSensibleHeat)
+
+                  deallocate (Me%LastNetLongWave, STAT=STAT_CALL)
+                    if (STAT_CALL .NE. SUCCESS_) &
+                        stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR271'
+                    nullify(Me%LastNetLongWave)
+
+                  deallocate (Me%WarmLayerTimeOld, STAT=STAT_CALL)
+                    if (STAT_CALL .NE. SUCCESS_) &
+                        stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR272'
+                    nullify(Me%WarmLayerTimeOld)
+
+                  deallocate (Me%WarmLayerJump, STAT=STAT_CALL)
+                    if (STAT_CALL .NE. SUCCESS_) &
+                        stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR273'
+                    nullify(Me%WarmLayerJump)
+
+                  deallocate (Me%WarmLayerJamset, STAT=STAT_CALL)
+                    if (STAT_CALL .NE. SUCCESS_) &
+                        stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR274'
+                    nullify(Me%WarmLayerJamset)
+
+                  deallocate (Me%SkinTemperature, STAT=STAT_CALL)
+                    if (STAT_CALL .NE. SUCCESS_) &
+                        stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR275'
+                    nullify(Me%SkinTemperature)
+
+                  deallocate (Me%CoolSkinDT, STAT=STAT_CALL)
+                    if (STAT_CALL .NE. SUCCESS_) &
+                        stop 'KillInterfaceWaterAir - ModuleInterfaceWaterAir - ERR276'
+                    nullify(Me%CoolSkinDT)
                     
                   endif
 !***********************************************EndCoareDeallocate*****************************        

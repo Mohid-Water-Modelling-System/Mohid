@@ -1920,6 +1920,8 @@ cd5 :   if (Me%State%CellFluxes) then
         logical  :: Found
         integer  :: i, j, k, ILB, IUB, JLB, JUB, KLB, KUB
         integer  :: CHUNK
+        integer  :: nN
+        real     :: SumN
  
 
         !Begin------------------------------------------------------------------
@@ -1955,6 +1957,35 @@ do1 :           do  k = KLB, KUB
                     if (Found) then
 
                         Me%ExternalVar%Prop(i, j, k) = BoundaryProp 
+
+                    else if (associated(Me%ExternalVar%WaterPoints3D)) then
+
+                        !No computed face (domain corners): mean of the adjacent water cells
+                        !(boundary neighbours, already set by null gradient). Without this the
+                        !corners keep the cold start value for ever.
+                        nN   = 0
+                        SumN = 0.
+                        if (i > ILB) then
+                            if (Me%ExternalVar%WaterPoints3D(i-1, j, k) == 1) then
+                                SumN = SumN + Me%ExternalVar%Prop(i-1, j, k); nN = nN + 1
+                            endif
+                        endif
+                        if (i < IUB) then
+                            if (Me%ExternalVar%WaterPoints3D(i+1, j, k) == 1) then
+                                SumN = SumN + Me%ExternalVar%Prop(i+1, j, k); nN = nN + 1
+                            endif
+                        endif
+                        if (j > JLB) then
+                            if (Me%ExternalVar%WaterPoints3D(i, j-1, k) == 1) then
+                                SumN = SumN + Me%ExternalVar%Prop(i, j-1, k); nN = nN + 1
+                            endif
+                        endif
+                        if (j < JUB) then
+                            if (Me%ExternalVar%WaterPoints3D(i, j+1, k) == 1) then
+                                SumN = SumN + Me%ExternalVar%Prop(i, j+1, k); nN = nN + 1
+                            endif
+                        endif
+                        if (nN > 0) Me%ExternalVar%Prop(i, j, k) = SumN / real(nN)
 
                     endif
 

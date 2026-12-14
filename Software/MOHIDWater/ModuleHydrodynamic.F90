@@ -800,6 +800,13 @@ Module ModuleHydrodynamic
     integer, parameter :: TotalVel_    = 1
     integer, parameter :: BarotrVel_   = 2
     integer, parameter :: BaroclVel_   = 3
+    !RELAX_REF_VEL 4: internal tide absorber - relaxes the baroclinic velocity towards its own low-pass
+    !(exponential running mean, ITA_PERIOD), so only the fast (tidal/inertial) baroclinic motion is damped
+    integer, parameter :: ITAbsorb_    = 4
+    !RELAX_REF_VEL 5: internal tide absorber for the M2 band only - the M2 component of the baroclinic velocity is
+    !extracted by complex demodulation (one exponential mean of period ITA_PERIOD) and only it is damped,
+    !so inertial, diurnal and slow (mesoscale/mean) baroclinic motions are left free
+    integer, parameter :: ITAM2_       = 5
 
     ! Wind forcing type
     integer, parameter :: NoWind_           = 0
@@ -1968,6 +1975,14 @@ Module ModuleHydrodynamic
         real, dimension(:,:,:), allocatable :: Assim_RefVelocity
         real, dimension(:,:,:), allocatable :: Assim_RefVelocity_Upscale
         real, dimension(:,:), allocatable   :: DecayTime_Upscale
+        real                                :: ITAPeriod            = 90000.
+        real, dimension(:,:,:), pointer     :: LowPassU => null(), LowPassV => null()
+        logical                             :: LowPassInitU         = .false.
+        logical                             :: LowPassInitV         = .false.
+        type (T_Time)                       :: LowPassTimeU, LowPassTimeV
+        !RELAX_REF_VEL 5: complex demodulation at M2, (:,:,:,1:4) = stage 1 Re, Im, stage 2 Re, Im
+        real, dimension(:,:,:,:), pointer   :: M2DemodU => null(), M2DemodV => null()
+        type (T_Time)                       :: ITARefTime
     endtype
 
     private :: T_SubModel
@@ -13922,8 +13937,28 @@ cd2 :           if (IC3D(i,j,k)>0) then
 
         if (Me%Relaxation%ReferenceVelocity /= TotalVel_          .and.                 &
             Me%Relaxation%ReferenceVelocity /= BarotrVel_         .and.                 &
-            Me%Relaxation%ReferenceVelocity /= BaroclVel_)                              &
+            Me%Relaxation%ReferenceVelocity /= BaroclVel_         .and.                 &
+            Me%Relaxation%ReferenceVelocity /= ITAbsorb_          .and.                 &
+            Me%Relaxation%ReferenceVelocity /= ITAM2_)                                  &
             call SetError(FATAL_, KEYWORD_, 'ConstructRelaxation - Hydrodynamic - ERR31.')
+
+        if (Me%Relaxation%ReferenceVelocity == ITAbsorb_ .or. Me%Relaxation%ReferenceVelocity == ITAM2_) then
+            !Period [s] of the exponential running mean used by the internal tide absorber
+            !(RELAX_REF_VEL 4: reference = running mean, default 25 h; RELAX_REF_VEL 5: the exponential mean
+            !applied to the M2-demodulated velocity, default 1 day)
+            if (Me%Relaxation%ReferenceVelocity == ITAM2_) Me%Relaxation%ITAPeriod = 86400.
+            call GetData(Me%Relaxation%ITAPeriod,                                       &
+                         Me%ObjEnterData, iflag,                                        &
+                         keyword       = 'ITA_PERIOD',                                  &
+                         default       = Me%Relaxation%ITAPeriod,                       &
+                         SearchType    = FromFile,                                      &
+                         ClientModule  ='ModuleHydrodynamic',                           &
+                         STAT          = status)
+            if (status /= SUCCESS_) call SetError(FATAL_, INTERNAL_, "ConstructRelaxation - Hydrodynamic - ERR31b")
+            if (Me%Relaxation%ITAPeriod <= 0.) call SetError(FATAL_, KEYWORD_, "ConstructRelaxation - Hydrodynamic - ERR31c")
+            !fixed origin for the M2 phase, so that the demodulated amplitudes stay valid across restarts
+            call SetDate(Me%Relaxation%ITARefTime, 2000, 1, 1, 0, 0, 0)
+        endif
 
                 
         if (Me%ComputeOptions%OperationalDefault) then
@@ -13964,6 +13999,25 @@ cd2 :           if (IC3D(i,j,k)>0) then
 
             allocate (Me%Relaxation%Assim_ModelVel(ILB:IUB, JLB:JUB, KLB:KUB), STAT = status)
             if (status /= SUCCESS_) call SetError(FATAL_, INTERNAL_, "Failed allocation of Assim_ModelVel")
+
+            !LowPassU/V may already have been allocated and read from the restart (Read_Final_HDF5)
+            if (Me%Relaxation%ReferenceVelocity == ITAbsorb_ .and. .not. associated(Me%Relaxation%LowPassU)) then
+                allocate (Me%Relaxation%LowPassU(ILB:IUB, JLB:JUB, KLB:KUB), Me%Relaxation%LowPassV(ILB:IUB, JLB:JUB, KLB:KUB), &
+                          STAT = status)
+                if (status /= SUCCESS_) call SetError(FATAL_, INTERNAL_, "Failed allocation of LowPassU/V")
+                Me%Relaxation%LowPassU(:,:,:) = 0.; Me%Relaxation%LowPassV(:,:,:) = 0.
+            endif
+
+            !M2DemodU/V may already have been allocated and read from the restart (Read_Final_HDF5); otherwise start
+            !from zero (the M2 amplitude builds up over ~2 ITA_PERIOD)
+            if (Me%Relaxation%ReferenceVelocity == ITAM2_ .and. .not. associated(Me%Relaxation%M2DemodU)) then
+                allocate (Me%Relaxation%M2DemodU(ILB:IUB, JLB:JUB, KLB:KUB, 4),                                 &
+                          Me%Relaxation%M2DemodV(ILB:IUB, JLB:JUB, KLB:KUB, 4), STAT = status)
+                if (status /= SUCCESS_) call SetError(FATAL_, INTERNAL_, "Failed allocation of M2DemodU/V")
+                Me%Relaxation%M2DemodU(:,:,:,:) = 0.; Me%Relaxation%M2DemodV(:,:,:,:) = 0.
+                Me%Relaxation%LowPassInitU = .true.; Me%Relaxation%LowPassInitV = .true.
+                Me%Relaxation%LowPassTimeU = Me%CurrentTime; Me%Relaxation%LowPassTimeV = Me%CurrentTime
+            endif
 
             Me%Forces%Relax_Aceleration(:,:,:) = FillValueReal
         endif
@@ -39569,11 +39623,10 @@ do3:            do k = kbottom, KUB
         Upscaling = .false.
         Downscaling = .false.
 
-        if (Me%Relaxation%ReferenceVelocity == TotalVel_ .or. Me%Relaxation%ReferenceVelocity == BarotrVel_)  then
-            Velocity_UV_New      => Me%Velocity%Horizontal%UV%New
-        else if (Me%Relaxation%ReferenceVelocity == BaroclVel_) then
-            Velocity_UV_New      => Me%VelBaroclinic%UV%New
-        endif
+        !RELAX_REF_VEL 3 (BaroclVel_): the baroclinic part (velocity minus its vertical mean) is computed below
+        !from the total velocity for both the model and the reference, so it no longer depends on
+        !BAROCLINIC_RADIATION (VelBaroclinic is only associated when baroclinic radiation is on).
+        Velocity_UV_New      => Me%Velocity%Horizontal%UV%New
 
         !End - Shorten variables name
 
@@ -39665,6 +39718,33 @@ do3:            do k = kbottom, KUB
 
         elseif (LocalSolution == Gauge_) then
             stop 'ModifyRelaxAceleration - ModuleHydrodynamic - ERR10'
+        endif
+
+        if (Me%Relaxation%ReferenceVelocity == BaroclVel_) then
+            call RemoveVerticalMean_UV(Me%Relaxation%Assim_RefVelocity, Me%External_Var%ComputeFaces3D_UV, &
+                                       Me%External_Var%KFloor_UV, Me%External_Var%DUZ_VZ, Me%External_Var%WaterColumnUV)
+        endif
+
+        if (Me%Relaxation%ReferenceVelocity == ITAbsorb_) then
+            !Internal tide absorber: the reference is the running mean of the model's own baroclinic velocity
+            !(Assim_ModelVel already holds the baroclinic part), not the assimilation fields
+            if (Me%Direction%XY == DirectionX_) then
+                call UpdateLowPass_UV(Me%Relaxation%LowPassU, Me%Relaxation%LowPassInitU, Me%Relaxation%LowPassTimeU)
+                Me%Relaxation%Assim_RefVelocity(:,:,:) = Me%Relaxation%LowPassU(:,:,:)
+            else
+                call UpdateLowPass_UV(Me%Relaxation%LowPassV, Me%Relaxation%LowPassInitV, Me%Relaxation%LowPassTimeV)
+                Me%Relaxation%Assim_RefVelocity(:,:,:) = Me%Relaxation%LowPassV(:,:,:)
+            endif
+        endif
+
+        if (Me%Relaxation%ReferenceVelocity == ITAM2_) then
+            !M2 band absorber: reference = baroclinic velocity minus its M2 component, so the relaxation
+            !acceleration is -u_M2/tau and only the semidiurnal internal tide is damped
+            if (Me%Direction%XY == DirectionX_) then
+                call UpdateM2Demod_UV(Me%Relaxation%M2DemodU, Me%Relaxation%LowPassTimeU)
+            else
+                call UpdateM2Demod_UV(Me%Relaxation%M2DemodV, Me%Relaxation%LowPassTimeV)
+            endif
         endif
 
         if (Upscaling) then
@@ -39972,9 +40052,123 @@ do3:            do k = kbottom, KUB
             !$OMP END PARALLEL
         else
             Me%Relaxation%Assim_ModelVel(:,:,:)  = Velocity_UV_New(:,:,:)
+            if (Me%Relaxation%ReferenceVelocity == BaroclVel_ .or. Me%Relaxation%ReferenceVelocity == ITAbsorb_ .or.  &
+                Me%Relaxation%ReferenceVelocity == ITAM2_) then
+                call RemoveVerticalMean_UV(Me%Relaxation%Assim_ModelVel, ComputeFaces3D_UV, KFloor_UV, DUZ_VZ, WaterColumnUV)
+            endif
         endif
 
     end subroutine Compute_ModelVelocity
+
+    !----------------------------------------------------------------------------------
+    !>@Brief
+    !>Removes the vertical (thickness weighted) mean of a 3D UV field, leaving its baroclinic part.
+    !>Used by RELAX_REF_VEL 3 so that the relaxation acts only on the baroclinic velocity and has zero
+    !>vertical mean (it does not damp the barotropic flow, e.g. the tide imposed at the open boundary).
+    subroutine RemoveVerticalMean_UV(Field, ComputeFaces3D_UV, KFloor_UV, DUZ_VZ, WaterColumnUV)
+        real,    dimension(:,:,:), allocatable, intent(INOUT) :: Field
+        integer, dimension(:,:,:), pointer,     intent(IN)    :: ComputeFaces3D_UV
+        integer, dimension(:,:),   pointer,     intent(IN)    :: KFloor_UV
+        real,    dimension(:,:,:), pointer,     intent(IN)    :: DUZ_VZ
+        real,    dimension(:,:  ), pointer,     intent(IN)    :: WaterColumnUV
+        integer                                               :: ILB, IUB, JLB, JUB, KUB, kbottom, i, j, k, CHUNK
+        real                                                  :: Mean
+        IUB = Me%WorkSize%IUB;  JUB = Me%WorkSize%JUB;  KUB = Me%WorkSize%KUB
+        ILB = Me%WorkSize%ILB;  JLB = Me%WorkSize%JLB
+        CHUNK = CHUNK_J(JLB, JUB)
+        !$OMP PARALLEL PRIVATE(I,J,K,kbottom,Mean)
+        !$OMP DO SCHEDULE(DYNAMIC,CHUNK)
+        do  J = JLB, JUB
+        do  I = ILB, IUB
+            if (ComputeFaces3D_UV(I, J, KUB) == Covered .and. WaterColumnUV(I, J) > 0.) then
+                kbottom = KFloor_UV(I, J)
+                Mean    = 0.
+                do K = kbottom, KUB
+                    Mean = Mean + Field(I, J, K) * DUZ_VZ(I, J, K) / WaterColumnUV(I, J)
+                enddo
+                do K = kbottom, KUB
+                    Field(I, J, K) = Field(I, J, K) - Mean
+                enddo
+            endif
+        enddo
+        enddo
+        !$OMP END DO NOWAIT
+        !$OMP END PARALLEL
+    end subroutine RemoveVerticalMean_UV
+
+    !----------------------------------------------------------------------------------
+    !>@Brief
+    !>RELAX_REF_VEL 4: exponential running mean (period ITA_PERIOD) of the baroclinic model velocity
+    !>(Assim_ModelVel). Kept in the restart (/Results/ITA LowPass U|V); without it, initialised with the first value.
+    subroutine UpdateLowPass_UV(LowPass, Initialised, LastTime)
+        real, dimension(:,:,:), pointer                    :: LowPass
+        logical,                             intent(INOUT) :: Initialised
+        type (T_Time),                       intent(INOUT) :: LastTime
+        real                                               :: DT, Alpha
+        if (.not. Initialised) then
+            LowPass(:,:,:) = Me%Relaxation%Assim_ModelVel(:,:,:)
+            Initialised    = .true.
+        else
+            DT = Me%CurrentTime - LastTime
+            if (DT > 0.) then
+                Alpha = DT / (Me%Relaxation%ITAPeriod + DT)
+                LowPass(:,:,:) = LowPass(:,:,:) + Alpha * (Me%Relaxation%Assim_ModelVel(:,:,:) - LowPass(:,:,:))
+            endif
+        endif
+        LastTime = Me%CurrentTime
+    end subroutine UpdateLowPass_UV
+
+    !----------------------------------------------------------------------------------
+    !>@Brief
+    !>RELAX_REF_VEL 5: M2 component of the baroclinic model velocity (Assim_ModelVel) by complex demodulation:
+    !>z = u exp(-i w t), one exponential mean (period ITA_PERIOD) gives the complex amplitude Z (slots 3-4 = copy of 1-2),
+    !>u_M2 = 2 Re(Z exp(i w t)). t counts from 2000-01-01 so Z is valid across restarts (/Results/ITA M2 U|V n).
+    !>Sets Assim_RefVelocity = Assim_ModelVel - u_M2. Damping relative to M2 (real part of the response, ITA_PERIOD 1 d):
+    !>S2 0.85, N2 0.98, inertial (18-22 h) ~0.05, K1 0.03, mean flow < 0.01 - never negative.
+    subroutine UpdateM2Demod_UV(D, LastTime)
+        real, dimension(:,:,:,:), pointer                  :: D
+        type (T_Time),                       intent(INOUT) :: LastTime
+        real(8), parameter                                 :: OmegaM2 = 2.d0*3.14159265358979d0/(12.4206012d0*3600.d0)
+        real(8)                                            :: Phase
+        real                                               :: DT, Alpha, CosP, SinP
+        integer                                            :: i, j, k, ILB, IUB, JLB, JUB, KLB, KUB
+        real                                               :: zr, zi
+        ILB = Me%WorkSize%ILB; IUB = Me%WorkSize%IUB; JLB = Me%WorkSize%JLB; JUB = Me%WorkSize%JUB
+        KLB = Me%WorkSize%KLB; KUB = Me%WorkSize%KUB
+        Phase = OmegaM2 * (Me%CurrentTime - Me%Relaxation%ITARefTime)
+        CosP  = real(cos(Phase)); SinP = real(sin(Phase))
+        DT    = Me%CurrentTime - LastTime
+        Alpha = 0.
+        if (DT > 0.) Alpha = DT / (Me%Relaxation%ITAPeriod + DT)
+        !$OMP PARALLEL PRIVATE(i,j,k,zr,zi)
+        !$OMP DO SCHEDULE(DYNAMIC, CHUNK_J(JLB, JUB))
+        do j = JLB, JUB
+        do i = ILB, IUB
+        do k = KLB, KUB
+            !faces not computed (below the bottom, land) hold FillValue: keep the amplitudes at zero there
+            if (abs(Me%Relaxation%Assim_ModelVel(i,j,k)) > 100.) then
+                D(i,j,k,:) = 0.
+                Me%Relaxation%Assim_RefVelocity(i,j,k) = Me%Relaxation%Assim_ModelVel(i,j,k)
+                cycle
+            endif
+            zr =   Me%Relaxation%Assim_ModelVel(i,j,k) * CosP
+            zi = - Me%Relaxation%Assim_ModelVel(i,j,k) * SinP
+            D(i,j,k,1) = D(i,j,k,1) + Alpha * (zr         - D(i,j,k,1))
+            D(i,j,k,2) = D(i,j,k,2) + Alpha * (zi         - D(i,j,k,2))
+            !single exponential mean: its response 1/(1+i dw T) has a positive real part at every frequency offset dw,
+            !so the relaxation is always dissipative. (A cascade of two means, 1/(1+i dw T)**2, has a negative real
+            !part for dw T > 1 - inertial and mean motions in the sponge were AMPLIFIED: L2m2, 20/11/2026.)
+            D(i,j,k,3) = D(i,j,k,1)
+            D(i,j,k,4) = D(i,j,k,2)
+            Me%Relaxation%Assim_RefVelocity(i,j,k) = Me%Relaxation%Assim_ModelVel(i,j,k)                       &
+                                                    - 2. * (D(i,j,k,3) * CosP - D(i,j,k,4) * SinP)
+        enddo
+        enddo
+        enddo
+        !$OMP END DO
+        !$OMP END PARALLEL
+        LastTime = Me%CurrentTime
+    end subroutine UpdateM2Demod_UV
 
     !-----------------------------------------------------------------------------------
     !>@author Joao Sobrinho Maretec
@@ -55148,6 +55342,9 @@ cd4:    if (.not. Me%ComputeOptions%BaroclinicRadia == NoRadiation_) then
         integer,    dimension(:),       pointer     :: AuxInt
         real,       dimension(:),       pointer     :: AuxReal
         character (Len = Pathlength)                :: filename
+        integer                                     :: n
+        character (Len = 1)                         :: AuxChar
+        real,       dimension(:,:,:),   pointer     :: Aux3DW
         !----------------------------------------------------------------------
 
         allocate(AuxReal(1), AuxInt(1))
@@ -55611,6 +55808,37 @@ cd4:    if (.not. Me%ComputeOptions%BaroclinicRadia == NoRadiation_) then
                                  STAT           = STAT_CALL)
             if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR430'
 
+        endif
+
+        !Internal tide absorber (RELAX_REF_VEL 4): running mean of the baroclinic velocity
+        if (associated(Me%Relaxation%LowPassU) .and. Me%Relaxation%LowPassInitU .and. Me%Relaxation%LowPassInitV) then
+            call HDF5SetLimits   (ObjHDF5, ILB, IUB, JLB, JUB, KLB, KUB, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR435'
+            call HDF5WriteData  (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA LowPass U", Units = "m/s", &
+                                 Array3D = Me%Relaxation%LowPassU, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR436'
+            call HDF5WriteData  (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA LowPass V", Units = "m/s", &
+                                 Array3D = Me%Relaxation%LowPassV, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR437'
+        endif
+
+        !Internal tide absorber M2 band (RELAX_REF_VEL 5): demodulated complex amplitudes
+        if (associated(Me%Relaxation%M2DemodU)) then
+            call HDF5SetLimits   (ObjHDF5, ILB, IUB, JLB, JUB, KLB, KUB, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR438'
+            allocate(Aux3DW(Me%Size%ILB:Me%Size%IUB, Me%Size%JLB:Me%Size%JUB, Me%Size%KLB:Me%Size%KUB))
+            do n = 1, 4
+                write(AuxChar,'(i1)') n
+                Aux3DW(:,:,:) = Me%Relaxation%M2DemodU(:,:,:,n)
+                call HDF5WriteData  (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA M2 U "//AuxChar,      &
+                                     Units = "m/s", Array3D = Aux3DW, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR439a'
+                Aux3DW(:,:,:) = Me%Relaxation%M2DemodV(:,:,:,n)
+                call HDF5WriteData  (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA M2 V "//AuxChar,      &
+                                     Units = "m/s", Array3D = Aux3DW, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'Write_Final_HDF5 - ModuleHydrodynamic - ERR439b'
+            enddo
+            deallocate(Aux3DW)
         endif
 
         call KillHDF5 (ObjHDF5, STAT = STAT_CALL)
@@ -56083,6 +56311,8 @@ i1:     if (STAT_CALL /= SUCCESS_) then
         real,    dimension(:,:,:), pointer :: Aux3DReal
         real(8), dimension(:,:,:), pointer :: Aux3DR8
         logical                            :: Exist, HDF5Stop
+        integer                            :: n
+        character (Len = 1)                :: AuxChar
 
         !----------------------------------------------------------------------
 
@@ -56714,6 +56944,57 @@ i1:     if (HDF5FormatOK) then
                     write(*,*) 'in less dissipative enviroments like the Ocean'
                 endif
 
+            endif
+
+            !Internal tide absorber (RELAX_REF_VEL 4): running mean, if present in the restart
+            call GetHDF5DataSetExist (HDF5ID = ObjHDF5, DataSetName = "/Results/ITA LowPass U", Exist = Exist, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR511'
+            if (Exist) then
+                if (.not. associated(Me%Relaxation%LowPassU)) then
+                    allocate(Me%Relaxation%LowPassU(Me%Size%ILB:Me%Size%IUB, Me%Size%JLB:Me%Size%JUB, Me%Size%KLB:Me%Size%KUB))
+                    allocate(Me%Relaxation%LowPassV(Me%Size%ILB:Me%Size%IUB, Me%Size%JLB:Me%Size%JUB, Me%Size%KLB:Me%Size%KUB))
+                endif
+                Me%Relaxation%LowPassU(:,:,:) = 0.; Me%Relaxation%LowPassV(:,:,:) = 0.
+                call HDF5SetLimits   (ObjHDF5, ILW, IUW, JLW, JUW, KLB, KUB, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR512'
+                call HDF5ReadWindow (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA LowPass U", &
+                                     Array3D = Aux3DReal, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR513'
+                Me%Relaxation%LowPassU(ILB:IUB,JLB:JUB,KLB:KUB) = Aux3DReal(ILW:IUW,JLW:JUW,KLB:KUB)
+                call HDF5ReadWindow (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA LowPass V", &
+                                     Array3D = Aux3DReal, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR514'
+                Me%Relaxation%LowPassV(ILB:IUB,JLB:JUB,KLB:KUB) = Aux3DReal(ILW:IUW,JLW:JUW,KLB:KUB)
+                Me%Relaxation%LowPassInitU = .true.;    Me%Relaxation%LowPassInitV = .true.
+                Me%Relaxation%LowPassTimeU = Me%BeginTime; Me%Relaxation%LowPassTimeV = Me%BeginTime
+                write(*,*) 'Read_Final_HDF5: internal tide absorber running mean read from the restart'
+            endif
+
+            !Internal tide absorber M2 band (RELAX_REF_VEL 5): demodulated amplitudes, if present in the restart
+            call GetHDF5DataSetExist (HDF5ID = ObjHDF5, DataSetName = "/Results/ITA M2 U 1", Exist = Exist, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR515'
+            if (Exist) then
+                if (.not. associated(Me%Relaxation%M2DemodU)) then
+                    allocate(Me%Relaxation%M2DemodU(Me%Size%ILB:Me%Size%IUB, Me%Size%JLB:Me%Size%JUB, Me%Size%KLB:Me%Size%KUB, 4))
+                    allocate(Me%Relaxation%M2DemodV(Me%Size%ILB:Me%Size%IUB, Me%Size%JLB:Me%Size%JUB, Me%Size%KLB:Me%Size%KUB, 4))
+                endif
+                Me%Relaxation%M2DemodU(:,:,:,:) = 0.; Me%Relaxation%M2DemodV(:,:,:,:) = 0.
+                call HDF5SetLimits   (ObjHDF5, ILW, IUW, JLW, JUW, KLB, KUB, STAT = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR516'
+                do n = 1, 4
+                    write(AuxChar,'(i1)') n
+                    call HDF5ReadWindow (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA M2 U "//AuxChar,  &
+                                         Array3D = Aux3DReal, STAT = STAT_CALL)
+                    if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR517'
+                    Me%Relaxation%M2DemodU(ILB:IUB,JLB:JUB,KLB:KUB,n) = Aux3DReal(ILW:IUW,JLW:JUW,KLB:KUB)
+                    call HDF5ReadWindow (HDF5ID = ObjHDF5, GroupName = "/Results", Name = "ITA M2 V "//AuxChar,  &
+                                         Array3D = Aux3DReal, STAT = STAT_CALL)
+                    if (STAT_CALL /= SUCCESS_) stop 'Read_Final_HDF5 - ModuleHydrodynamic - ERR518'
+                    Me%Relaxation%M2DemodV(ILB:IUB,JLB:JUB,KLB:KUB,n) = Aux3DReal(ILW:IUW,JLW:JUW,KLB:KUB)
+                enddo
+                Me%Relaxation%LowPassInitU = .true.;    Me%Relaxation%LowPassInitV = .true.
+                Me%Relaxation%LowPassTimeU = Me%BeginTime; Me%Relaxation%LowPassTimeV = Me%BeginTime
+                write(*,*) 'Read_Final_HDF5: internal tide absorber (M2 band) amplitudes read from the restart'
             endif
 
             call KillHDF5(ObjHDF5, STAT = STAT_CALL)
