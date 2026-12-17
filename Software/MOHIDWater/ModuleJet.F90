@@ -59,6 +59,20 @@ Module ModuleJet
 !                 are clamped. A drop by 2 or more is applied.
 !     Kept as before: CorJet forced entrainment, CorJet wake term, JetLag,
 !     and the surface/bottom/turn-back tests based on the port density.
+!   Stage C - CorJet in a current (EXPERIMENTAL, for ablation tests).
+!     Defaults are LEGACY, LEGACY and PORT. An unmarked data file
+!     reproduces stage B. The other values are opt-in.
+!     [EXPERIMENTAL] CORJET_FORCED_ENTRAINMENT = LEGACY | AZIMUTHAL
+!                    Default LEGACY is proportional to |sin(phi)| and is
+!                    maximum in crossflow. AZIMUTHAL uses |sin(phi)*cos(phi)|
+!                    and is zero for a perpendicular jet. Not the default
+!                    until the ablation says otherwise.
+!     [EXPERIMENTAL] CORJET_WAKE_TERM = LEGACY | EXCESS
+!                    Default LEGACY: 0.055*max(U.e/V, 0).
+!                    EXCESS: 0.055*U.e/(uc + Ua), signed. Counterflow can
+!                    cut alpha down to zero.
+!     [EXPERIMENTAL] CONTACT_DENSITY = PORT | PLUME. Default PORT.
+!                    The turn-back test always uses the port density.
 !
 ! !FILES USED:   
 !   Do not use any file. All the files are defined by the client module (ModuleLagrangian)
@@ -117,10 +131,14 @@ Module ModuleJet
 !   SURFACE_TEMPERATURE     : real (ºC)        [16]       !ambient surface temperature when a LINEAR water column is admitted 
 !   SURFACE_VELU            : real (m/s)       [0.2]      !ambient surface velocity U when a LINEAR water column is admitted
 !   SURFACE_VELV            : real (m/s)       [0]        !ambient surface velocity V when a LINEAR water column is admitted
+!   CORJET_FORCED_ENTRAINMENT : string ()  [LEGACY]    !EXPERIMENTAL. LEGACY (default) or AZIMUTHAL
+!   CORJET_WAKE_TERM        : string ()        [LEGACY]   !EXPERIMENTAL. LEGACY (default) or EXCESS
+!   CONTACT_DENSITY         : string ()        [PORT]     !EXPERIMENTAL. PORT (default) or PLUME density in the
+                                                          !surface/bottom contact test
 
     use ModuleGlobalData
     use ModuleEnterData,      only : ConstructEnterData, GetData, KillEnterData, GetExtractType
-    use ModuleFunctions,      only : SigmaUNESCO, normcrossprod_v2
+    use ModuleFunctions,      only : SigmaUNESCO, normcrossprod_v2, FromLower2UpperCase
     use ModuleHorizontalGrid, only : GetCellRotation    
 
     implicit none 
@@ -237,6 +255,13 @@ Module ModuleJet
     !floored both closures at 4.66 and dropped the sign, so a dense jet was
     !treated as a buoyant one. CorJet now keeps the sign and uses 4.67.
     real,                          parameter :: CorJetPlumeFroude = 4.67
+    ![EXPERIMENTAL] Ablation switches (stage C)
+    integer,                       parameter :: ForcedLegacy = 1, ForcedAzimuthal = 2
+    integer,                       parameter :: WakeLegacy   = 1, WakeExcess      = 2
+    integer,                       parameter :: ContactPort  = 1, ContactPlume    = 2
+    character(LEN = StringLength), parameter :: Char_Legacy = "LEGACY", Char_Azimuthal = "AZIMUTHAL", &
+                                                Char_Excess = "EXCESS", Char_Port      = "PORT",      &
+                                                Char_Plume  = "PLUME"
 
    
     !Types---------------------------------------------------------------------
@@ -308,6 +333,9 @@ Module ModuleJet
         real                            :: MaxDV                        = null_real
         real                            :: MaxDT                        = null_real
         integer                         :: Parametrization              = null_int
+        integer                         :: CorJetForced                 = null_int
+        integer                         :: CorJetWake                   = null_int
+        integer                         :: ContactDensity               = null_int
     end type T_NumericalOptions
 
     type T_OutPut
@@ -564,6 +592,7 @@ if0 :   if (ready_ .EQ. OFF_ERR_) then
         integer                                     :: FromFile
         integer                                     :: STAT_CALL
         character(LEN=StringLength)                 :: StringAux
+        character(LEN=StringLength)                 :: StringUpper
 
         !Begin-----------------------------------------------------------------
 
@@ -1113,6 +1142,64 @@ if0 :   if (ready_ .EQ. OFF_ERR_) then
 
         if (STAT_CALL /= SUCCESS_) stop 'ReadJetData - ModuleJet - ERR70'      
         
+        ![EXPERIMENTAL] Ablation switches (stage C). Defaults reproduce stage B.
+        !Values are accepted in either case.
+        call GetData(StringAux,                                                        &
+                     Me%ObjEnterData,                                                  &
+                     flag,                                                             &
+                     SearchType   = FromFile,                                          &
+                     keyword      ='CORJET_FORCED_ENTRAINMENT',                        &
+                     ClientModule ='ModuleJet',                                        &
+                     Default      = Char_Legacy,                                       &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadJetData - ModuleJet - ERR80'
+        call FromLower2UpperCase(StringAux, StringUpper)
+        if (StringUpper == Char_Azimuthal) then
+            Me%NumericalOptions%CorJetForced = ForcedAzimuthal
+        else if (StringUpper == Char_Legacy) then
+            Me%NumericalOptions%CorJetForced = ForcedLegacy
+        else
+            write(*,*) 'CORJET_FORCED_ENTRAINMENT accepts only AZIMUTHAL or LEGACY'
+            stop 'ReadJetData - ModuleJet - ERR81'
+        endif
+
+        call GetData(StringAux,                                                        &
+                     Me%ObjEnterData,                                                  &
+                     flag,                                                             &
+                     SearchType   = FromFile,                                          &
+                     keyword      ='CORJET_WAKE_TERM',                                 &
+                     ClientModule ='ModuleJet',                                        &
+                     Default      = Char_Legacy,                                       &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadJetData - ModuleJet - ERR82'
+        call FromLower2UpperCase(StringAux, StringUpper)
+        if (StringUpper == Char_Excess) then
+            Me%NumericalOptions%CorJetWake = WakeExcess
+        else if (StringUpper == Char_Legacy) then
+            Me%NumericalOptions%CorJetWake = WakeLegacy
+        else
+            write(*,*) 'CORJET_WAKE_TERM accepts only EXCESS or LEGACY'
+            stop 'ReadJetData - ModuleJet - ERR83'
+        endif
+
+        call GetData(StringAux,                                                        &
+                     Me%ObjEnterData,                                                  &
+                     flag,                                                             &
+                     SearchType   = FromFile,                                          &
+                     keyword      ='CONTACT_DENSITY',                                  &
+                     ClientModule ='ModuleJet',                                        &
+                     Default      = Char_Port,                                         &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadJetData - ModuleJet - ERR84'
+        call FromLower2UpperCase(StringAux, StringUpper)
+        if (StringUpper == Char_Port) then
+            Me%NumericalOptions%ContactDensity = ContactPort
+        else if (StringUpper == Char_Plume) then
+            Me%NumericalOptions%ContactDensity = ContactPlume
+        else
+            write(*,*) 'CONTACT_DENSITY accepts only PORT or PLUME'
+            stop 'ReadJetData - ModuleJet - ERR85'
+        endif
     end subroutine ReadJetData
 
 
@@ -1818,11 +1905,24 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
             Me%Evolution%Fl2 = Fl2Signed
             PlumeTerm = 0.6 * SinTheta / Fl2Signed
 
-            !Wake term as in the previous code (crossflow terms: stage C).
-            if (Me%Evolution%VelModulus > 1.e-8) then
-                WakeTerm = 0.055 * Max(Me%Evolution%AmbientModulusT / Me%Evolution%VelModulus, 0.)
+            if (Me%NumericalOptions%CorJetWake == WakeExcess) then
+                ![EXPERIMENTAL] Opt-in wake term, 0.055*U.e/(uc + Ua).
+                !U.e is signed. In counterflow the term is negative and
+                !SigmaS is floored at zero below. Coflow is unchanged by
+                !that sign. The default remains the legacy term.
+                Ua = Me%Ambient%LocalVelModulus
+                if (uc + Ua > 1.e-8) then
+                    WakeTerm = 0.055 * Me%Evolution%AmbientModulusT / (uc + Ua)
+                else
+                    WakeTerm = 0.
+                endif
             else
-                WakeTerm = 0.
+                !LEGACY wake term
+                if (Me%Evolution%VelModulus > 1.e-8) then
+                    WakeTerm = 0.055 * Max(Me%Evolution%AmbientModulusT / Me%Evolution%VelModulus, 0.)
+                else
+                    WakeTerm = 0.
+                endif
             endif
 
             Me%Evolution%SigmaS = 0.055 + PlumeTerm + WakeTerm
@@ -1899,15 +1999,37 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         !Arguments-------------------------------------------------------------
            
         !Local-----------------------------------------------------------------
-        
+        real :: b, Ua, CosPhi, SinPhi
         !----------------------------------------------------------------------
 
 
         If (Me%Evolution%DragEntrainmentON) Then
 
             If (Me%NumericalOptions%Parametrization == CORJET) Then
-                Me%Evolution%DragEntrainment = SigmaD          *    &
-                Me%Evolution%AmbientModulusN * Me%Evolution%ContactArea /  Sqrt(2.)
+                if (Me%NumericalOptions%CorJetForced == ForcedAzimuthal) then
+                    ![EXPERIMENTAL] Opt-in. alpha4 = SigmaD:
+                    !2*pi*b*Ua*|sin(phi)*cos(phi)|*alpha4*ds. The factor is zero
+                    !for a perpendicular jet (cos(phi) = 0), which is where the
+                    !projected flux is maximum, and zero in coflow. The legacy
+                    !term is proportional to |sin(phi)| and stays the default
+                    !until an ablation against Jirka (2004) says otherwise.
+                    b  = Me%Evolution%Diameter / (2. * sqrt(2.))
+                    Ua = Me%Ambient%LocalVelModulus
+                    if (Ua > 1.e-8) then
+                        CosPhi = Me%Evolution%AmbientModulusT / Ua
+                        if (CosPhi > 1.)  CosPhi = 1.
+                        if (CosPhi < -1.) CosPhi = -1.
+                        SinPhi = sqrt(max(0., 1. - CosPhi * CosPhi))
+                        Me%Evolution%DragEntrainment = 2. * Pi * b * Ua * SinPhi * SigmaD * &
+                                                       abs(CosPhi) * Me%Evolution%Thickness
+                    else
+                        Me%Evolution%DragEntrainment = 0.
+                    endif
+                else
+                    !LEGACY: SigmaD * |Un| * ContactArea / sqrt(2) = 1.11*D*Ua*sin(phi)*ds
+                    Me%Evolution%DragEntrainment = SigmaD          *    &
+                    Me%Evolution%AmbientModulusN * Me%Evolution%ContactArea /  Sqrt(2.)
+                endif
             ElseIf (Me%NumericalOptions%Parametrization == JETLAG) Then
                 Me%Evolution%DragEntrainment = Me%Evolution%AmbientModulusN *    &
                 !Me%Evolution%Diameter * Me%Evolution%Thickness =
@@ -2198,7 +2320,7 @@ i3:             if (Me%Evolution%Diameter > Me%Evolution%MaxHorizLengthScale) th
    
         !Local-----------------------------------------------------------------
         real    :: dx, dy, dz, Aux, SurfaceLevel, BottomLevel, AuxRandX, AuxRandY, AuxRand
-        real    :: length, nx, ny, WaterColumn, Length_H
+        real    :: length, nx, ny, WaterColumn, Length_H, RefDensity
         integer :: I, J, K, Kbottom
         !----------------------------------------------------------------------
 
@@ -2224,6 +2346,14 @@ i3:             if (Me%Evolution%Diameter > Me%Evolution%MaxHorizLengthScale) th
         Me%Evolution%z     = Me%Evolution%z - dz
 
 
+        ![EXPERIMENTAL] CONTACT_DENSITY = PORT (default, previous behaviour) or
+        !PLUME (diluted element density) in the surface/bottom contact test.
+        if (Me%NumericalOptions%ContactDensity == ContactPlume) then
+            RefDensity = Me%Evolution%Density
+        else
+            RefDensity = Me%Port%Density
+        endif
+
 i1:     if (.not. Me%Evolution%VertBoundContact) then
     
             if (Me%Port%MonitorPlumeTop) then                
@@ -2234,7 +2364,7 @@ i1:     if (.not. Me%Evolution%VertBoundContact) then
 
 !            If (Me%NumericalOptions%Parametrization == CORJET)  Then
             
-            if (Me%Ambient%LocalDensity >= Me%Port%Density) then 
+            if (Me%Ambient%LocalDensity >= RefDensity) then
                 !Only valid for positive buoyancy plumes.  
             
 
@@ -2258,7 +2388,7 @@ i1:     if (.not. Me%Evolution%VertBoundContact) then
             !
             !end If
 
-            if (Me%Ambient%LocalDensity < Me%Port%Density) then             
+            if (Me%Ambient%LocalDensity < RefDensity) then
             
                 If (Me%Evolution%z >= BottomLevel - Aux) Then
                     Me%Evolution%z    = BottomLevel - Aux - Precision
@@ -2291,7 +2421,10 @@ i2:     if (Me%Evolution%VertBoundContact) then
             Me%Evolution%InversionZ = .true.
             endif
             
-        if (Me%Ambient%LocalDensity > Me%Port%Density) then 
+        ![CONCEPT] The turn-back test keeps the port density: it identifies the
+        !discharge type. With the diluted density a buoyant plume that overshoots
+        !its trap level in a stratified column would never stop here.
+        if (Me%Ambient%LocalDensity > Me%Port%Density) then
             !Only valid for positive buoyancy plumes.  
             if (Me%Evolution%z     > Me%Evolution%z_old .and. Me%Evolution%InversionZ) then
                 Me%Evolution%EndRun = .true.
