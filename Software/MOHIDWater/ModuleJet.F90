@@ -73,6 +73,13 @@ Module ModuleJet
 !                    cut alpha down to zero.
 !     [EXPERIMENTAL] CONTACT_DENSITY = PORT | PLUME. Default PORT.
 !                    The turn-back test always uses the port density.
+!   Stage D - JetLag (not tested yet).
+!     [NUMERICAL] Lee and Cheung local Froude with element radius and excess
+!                 speed, signed, floor from alpha_jet and alpha_plume.
+!     [NUMERICAL] JetLag drag on the projected area without sqrt(2).
+!     [NUMERICAL] JetLag initial time step with forced entrainment Un/pi.
+!     Not for merge. Cd stays 1.3, which is Jirka's value, not Lee's.
+!     Removing sqrt(2) changes the drag by about 1.4 with no calibration.
 !
 ! !FILES USED:   
 !   Do not use any file. All the files are defined by the client module (ModuleLagrangian)
@@ -262,6 +269,11 @@ Module ModuleJet
     character(LEN = StringLength), parameter :: Char_Legacy = "LEGACY", Char_Azimuthal = "AZIMUTHAL", &
                                                 Char_Excess = "EXCESS", Char_Port      = "PORT",      &
                                                 Char_Plume  = "PLUME"
+    ![NUMERICAL] Lee and Cheung Gaussian coefficients (stage D). JetLag no
+    !longer borrows the CorJet floor. 0.554 = (0.085 - 0.057) * Fr_p^2.
+    real,                          parameter :: JetLagAlphaJet    = 0.057
+    real,                          parameter :: JetLagAlphaPlume  = 0.085
+    real,                          parameter :: JetLagPlumeCoef   = 0.554
 
    
     !Types---------------------------------------------------------------------
@@ -1875,7 +1887,7 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
 
         !Local-----------------------------------------------------------------
         real :: b, uc, Gprime, Fl2Signed, SinTheta, PlumeTerm, WakeTerm, Ua
-        real :: AuxGravity
+        real :: radius, Fl2Floor, Inner, VelFactor
         !----------------------------------------------------------------------
 
         Ua       = Me%Ambient%LocalVelModulus
@@ -1930,17 +1942,34 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
 
         ElseIf (Me%NumericalOptions%Parametrization == JETLAG) Then
 
-            !JetLag as in the previous code (JetLag changes: stage D).
-            ![m/s]^2 = [m/s^2*m]
-            AuxGravity = Gravity * Me%Evolution%Diameter * Me%Evolution%dro / Me%Evolution%Density
-            If (AuxGravity == 0) Then
-                Me%Evolution%Fl2 = 100000000.0
-            Else
-                Me%Evolution%Fl2 = Me%Evolution%VelModulus ** 2 / AuxGravity
-            end If
-            Me%Evolution%Fl2 = Max(4.66 ** 2, Me%Evolution%Fl2)
-            Me%Evolution%SigmaS =  Sqrt(2.) * (0.057 + 0.554 * SinTheta / Me%Evolution%Fl2) &
-                        * (2 * Me%Evolution%VelModulus / (Me%Evolution%VelModulus + Me%Evolution%DVel))
+            ![NUMERICAL] Lee and Cheung: radius of the element and excess speed,
+            !signed. Floor from alpha_jet and alpha_plume, not CorJet's 4.67.
+            radius = Me%Evolution%Diameter / 2.
+            if (abs(Gprime) * radius > 1.e-12 .and. Me%Evolution%DVel > 1.e-8) then
+                Fl2Signed = Me%Evolution%DVel ** 2 / (Gprime * radius)
+            else
+                Fl2Signed = 1.e8
+            endif
+            Fl2Floor = JetLagPlumeCoef / (JetLagAlphaPlume - JetLagAlphaJet)
+            if (abs(Fl2Signed) < Fl2Floor) then
+                if (Fl2Signed < 0.) then
+                    Fl2Signed = -Fl2Floor
+                else
+                    Fl2Signed = Fl2Floor
+                endif
+            endif
+            Me%Evolution%Fl2 = Fl2Signed
+            PlumeTerm = JetLagPlumeCoef * SinTheta / Fl2Signed
+            Inner = JetLagAlphaJet + PlumeTerm
+            if (Inner < 0.)               Inner = 0.
+            if (Inner > JetLagAlphaPlume) Inner = JetLagAlphaPlume
+            if (Me%Evolution%VelModulus + Me%Evolution%DVel > 1.e-8) then
+                VelFactor = 2. * Me%Evolution%VelModulus / &
+                            (Me%Evolution%VelModulus + Me%Evolution%DVel)
+            else
+                VelFactor = 0.
+            endif
+            Me%Evolution%SigmaS = sqrt(2.) * Inner * VelFactor
 
         ElseIf (Me%NumericalOptions%Parametrization == MOHIDJET) Then
 
@@ -1979,7 +2008,11 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
                 Me%Evolution%DT = Me%NumericalOptions%MaxDT
             endif
         else
-            Den = Me%Evolution%SigmaS * Me%Evolution%DVel + SigmaD * Me%Evolution%AmbientModulusN
+            Den = Me%Evolution%SigmaS * Me%Evolution%DVel
+            if (Me%Evolution%DragEntrainmentON) then
+                ![NUMERICAL] Forced entrainment of the JetLag closure, Un/pi.
+                Den = Den + Me%Evolution%AmbientModulusN / Pi
+            endif
             if (Den > 1.e-12) then
                 Me%Evolution%DT = Me%NumericalOptions%MaxDV / 100. * Me%Evolution%Diameter / 4. / Den
             else
@@ -2031,8 +2064,9 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
                     Me%Evolution%AmbientModulusN * Me%Evolution%ContactArea /  Sqrt(2.)
                 endif
             ElseIf (Me%NumericalOptions%Parametrization == JETLAG) Then
+                ![CONCEPT] Lee's forced entrainment is the ambient flux through
+                !the windward projected width, ContactArea/pi.
                 Me%Evolution%DragEntrainment = Me%Evolution%AmbientModulusN *    &
-                !Me%Evolution%Diameter * Me%Evolution%Thickness =
                 Me%Evolution%ContactArea / Pi
             ElseIf (Me%NumericalOptions%Parametrization == MOHIDJET) Then
 
@@ -2153,8 +2187,10 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
                      * Me%Evolution%AmbientModulusN  * Me%Evolution%DT
         ElseIf (Me%NumericalOptions%Parametrization == JETLAG) Then
             Cd = 1.3
-            !Aux = Cd *  Sqrt(2.) * Me%Evolution%Diameter * Me%Evolution%Thickness / 2 &
-            Aux = Cd *  Sqrt(2.) * Me%Evolution%ContactArea / Pi / 2.                 &
+            ![NUMERICAL] Drag on the projected area D*length = ContactArea/pi.
+            !The old factor sqrt(2) was the CorJet top-hat match. Cd = 1.3 is
+            !Jirka's value; Lee's Cd is not given in the sources used.
+            Aux = Cd * Me%Evolution%ContactArea / Pi / 2.                            &
                      *  Me%Ambient%LocalDensity *                                     &
                      Me%Evolution%AmbientModulusN  * Me%Evolution%DT
         ElseIf (Me%NumericalOptions%Parametrization == MOHIDJET) Then
