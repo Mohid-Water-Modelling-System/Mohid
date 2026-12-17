@@ -473,6 +473,7 @@ Module ModuleInterfaceWaterAir
         real, pointer, dimension(:,:)               :: CoolSkinDT               => null()
         real, pointer, dimension(:,:)               :: SurfaceAlbedo            => null()
         real(8), pointer, dimension(:,:)            :: Scalar2D                 => null()
+        real,    pointer, dimension(:,:)            :: OutputMMDay              => null()   !evaporation / surface water flux written in mm/day
         real   , pointer, dimension(:,:)            :: WindShearVelocity        => null()
         integer                                     :: AerationEquation         = FillValueInt
         integer                                     :: CO2AerationEquation      = FillValueInt
@@ -6041,6 +6042,44 @@ do4:    do i=ILB, IUB
 #endif
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     
+    logical function IsVolumeFluxPerCell(IDNumber)
+
+        !Properties stored as a volume flux per cell [m3/s] (evaporation, surface water flux)
+        integer, intent(IN)                         :: IDNumber
+
+        IsVolumeFluxPerCell = (IDNumber == Evaporation_ .or. IDNumber == SurfaceWaterFlux_)
+
+    end function IsVolumeFluxPerCell
+
+    !--------------------------------------------------------------------------
+
+    subroutine VolumeFluxToMMDay(Field, FieldMMDay)
+
+        !Volume flux per cell [m3/s] -> water column rate [mm/day] (sign kept: negative = water lost by the ocean)
+        real, dimension(:,:), pointer               :: Field
+        real, dimension(:,:), pointer               :: FieldMMDay
+
+        integer                                     :: i, j, STAT_CALL
+
+        if (.not. associated(FieldMMDay)) then
+            allocate(FieldMMDay(Me%Size2D%ILB:Me%Size2D%IUB, Me%Size2D%JLB:Me%Size2D%JUB), STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'VolumeFluxToMMDay - ModuleInterfaceWaterAir - ERR10'
+        endif
+
+        FieldMMDay(:,:) = 0.
+        do j = Me%WorkSize2D%JLB, Me%WorkSize2D%JUB
+        do i = Me%WorkSize2D%ILB, Me%WorkSize2D%IUB
+            if (Me%ExtWater%WaterPoints2D(i, j) == WaterPoint .and. Me%ExternalVar%GridCellArea(i, j) > 0.) then
+                ![mm/day] = [m3/s] / [m2] * [s/day] * [mm/m]
+                FieldMMDay(i, j) = Field(i, j) / Me%ExternalVar%GridCellArea(i, j) * 86400. * 1000.
+            endif
+        enddo
+        enddo
+
+    end subroutine VolumeFluxToMMDay
+
+    !--------------------------------------------------------------------------
+
     subroutine OutPut_TimeSeries
 
         !External--------------------------------------------------------------
@@ -6067,9 +6106,17 @@ do4:    do i=ILB, IUB
                 
                 else
                     
-                    call WriteTimeSerie(Me%ObjTimeSerie,                            &
-                                        Data2D  = PropertyX%Field,                  &
-                                        STAT    = STAT_CALL)
+                    if (IsVolumeFluxPerCell(PropertyX%ID%IDNumber)) then
+                        !stored as a volume flux per cell [m3/s]: written as a rate [mm/day]
+                        call VolumeFluxToMMDay(PropertyX%Field, Me%OutputMMDay)
+                        call WriteTimeSerie(Me%ObjTimeSerie,                        &
+                                            Data2D  = Me%OutputMMDay,               &
+                                            STAT    = STAT_CALL)
+                    else
+                        call WriteTimeSerie(Me%ObjTimeSerie,                        &
+                                            Data2D  = PropertyX%Field,              &
+                                            STAT    = STAT_CALL)
+                    endif
                     if (STAT_CALL /= SUCCESS_)                                      &
                         stop 'OutPut_TimeSeries - ModuleInterfaceWaterAir - ERR01'
                     
@@ -6093,6 +6140,7 @@ do4:    do i=ILB, IUB
         integer                                 :: ILB, IUB, JLB, JUB
         integer                                 :: i, j
         integer                                 :: CHUNK
+        logical                                 :: VolPerCell
 
         !----------------------------------------------------------------------
 
@@ -6108,6 +6156,10 @@ do4:    do i=ILB, IUB
 
                 Me%Scalar2D(:,:) = 0.
 
+                !evaporation and surface water flux are already a volume flux per cell [m3/s]:
+                !summed as they are (the other properties are per unit area and are multiplied by it)
+                VolPerCell = IsVolumeFluxPerCell(PropertyX%ID%IDNumber)
+
                 if (MonitorPerformance) then
                     call StartWatch ("ModuleInterfaceWaterAir", "OutPut_BoxTimeSeries")
                 endif
@@ -6120,7 +6172,11 @@ do4:    do i=ILB, IUB
 
                     if(Me%ExtWater%WaterPoints2D(i,j) == WaterPoint)then
 
-                        Me%Scalar2D(i,j) = PropertyX%Field(i, j) * Me%ExternalVar%GridCellArea(i, j)
+                        if (VolPerCell) then
+                            Me%Scalar2D(i,j) = PropertyX%Field(i, j)
+                        else
+                            Me%Scalar2D(i,j) = PropertyX%Field(i, j) * Me%ExternalVar%GridCellArea(i, j)
+                        endif
                     
                     endif
 
@@ -6135,7 +6191,7 @@ do4:    do i=ILB, IUB
                                
                 call BoxDif(Me%ObjBoxDif,                           &
                             Me%Scalar2D,                            &
-                            "WaterAir "//trim(PropertyX%ID%name),   &
+                            trim(PropertyX%ID%name),                &   !same name as registered in StartOutputBoxFluxes
                             Me%ExtWater%WaterPoints2D,              &
                             STAT = STAT_CALL)
                 if (STAT_CALL /= SUCCESS_)  &
@@ -6289,13 +6345,25 @@ PropX:          do while (associated(PropertyX))
                                 
                             else
                             
-                                call HDF5WriteData  (Me%ObjHDF5, "/Results/"//PropertyX%ID%Name, &
-                                                     PropertyX%ID%Name, PropertyX%ID%Units,      &
-                                                     Array2D      = PropertyX%Field,             &
-                                                     OutputNumber = OutPutNumber,                &
-                                                     STAT         = STAT_CALL)
-                                if (STAT_CALL /= SUCCESS_)                                       &
-                                    stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR08a'
+                                if (IsVolumeFluxPerCell(PropertyX%ID%IDNumber)) then
+                                    !stored as a volume flux per cell [m3/s]: written as a rate [mm/day]
+                                    call VolumeFluxToMMDay(PropertyX%Field, Me%OutputMMDay)
+                                    call HDF5WriteData  (Me%ObjHDF5, "/Results/"//PropertyX%ID%Name, &
+                                                         PropertyX%ID%Name, "mm/day",               &
+                                                         Array2D      = Me%OutputMMDay,          &
+                                                         OutputNumber = OutPutNumber,            &
+                                                         STAT         = STAT_CALL)
+                                    if (STAT_CALL /= SUCCESS_)                                   &
+                                        stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR08b'
+                                else
+                                    call HDF5WriteData  (Me%ObjHDF5, "/Results/"//PropertyX%ID%Name, &
+                                                         PropertyX%ID%Name, PropertyX%ID%Units,      &
+                                                         Array2D      = PropertyX%Field,             &
+                                                         OutputNumber = OutPutNumber,                &
+                                                         STAT         = STAT_CALL)
+                                    if (STAT_CALL /= SUCCESS_)                                       &
+                                        stop 'OutPut_Results_HDF - ModuleInterfaceWaterAir - ERR08a'
+                                endif
                                 
                             endif
                            
@@ -7027,6 +7095,11 @@ cd1 :   if (ready_ .NE. OFF_ERR_) then
 
                     deallocate(Me%Scalar2D)
                     nullify   (Me%Scalar2D)
+                endif
+
+                if (associated(Me%OutputMMDay)) then
+                    deallocate(Me%OutputMMDay)
+                    nullify   (Me%OutputMMDay)
                 endif
                 
                 if (Me%IntOptions%WindShearVelAllocate) then
