@@ -37546,7 +37546,10 @@ ifn:                if (nCells > 1) then
                             kaux = FromDepth_2_layer(Me%External_Var%SZZ, Me%External_Var%OpenPoints3D, &
                                                      i, j, KLB, KUB, Depth_max, FixReferential)
 
-                            if (kaux >= kmin .or. kaux <= kmax) then
+                            ![CODE] The old test used .or., which is true for almost
+                            !every layer. Depth_max and Depth_min may move the
+                            !window only to a layer that is already inside it.
+                            if (kaux >= kmin .and. kaux <= kmax) then
                                 kmin = kaux
                             endif
 
@@ -37558,7 +37561,7 @@ ifn:                if (nCells > 1) then
                             kaux = FromDepth_2_layer(Me%External_Var%SZZ, Me%External_Var%OpenPoints3D, &
                                                      i, j, KLB, KUB, Depth_min, FixReferential)
 
-                            if (kaux >= kmin .or. kaux <= kmax) then
+                            if (kaux >= kmin .and. kaux <= kmax) then
                                 kmax = kaux
                             endif
 
@@ -50339,7 +50342,9 @@ i2:                 if      (FlowDistribution == DischByCell_       ) then
                             kaux = FromDepth_2_layer(Me%External_Var%SZZ, Me%External_Var%OpenPoints3D, &
                                                      i, j, KLB, KUB, Depth_max, FixReferential)
 
-                            if (kaux >= kmin .or. kaux <= kmax) then
+                            ![CODE] Same .or. to .and. fix as the momentum discharge.
+                            !A layer outside [kmin, kmax] must not move the bound.
+                            if (kaux >= kmin .and. kaux <= kmax) then
                                 kmin = kaux
                             endif
 
@@ -50351,7 +50356,7 @@ i2:                 if      (FlowDistribution == DischByCell_       ) then
                             kaux = FromDepth_2_layer(Me%External_Var%SZZ, Me%External_Var%OpenPoints3D, &
                                                      i, j, KLB, KUB, Depth_min, FixReferential)
 
-                            if (kaux >= kmin .or. kaux <= kmax) then
+                            if (kaux >= kmin .and. kaux <= kmax) then
                                 kmax = kaux
                             endif
 
@@ -50543,10 +50548,12 @@ do5:            do i = ILB, IUB
             Temperature3D => Me%External_Var%Temperature
 
         else
-            if (STAT_CALL /= SUCCESS_) then
-                write(*,*) 'Need to define in the waproperties input file the temperature property'
-                stop 'ModifyHydroMohidJet - ModuleHydrodynamic - ERR10'
-            endif
+            ![CODE] This branch means the temperature pointer is not associated.
+            !The old test also required STAT_CALL /= SUCCESS_, but STAT_CALL
+            !still held the result of an earlier call, so a missing temperature
+            !did not stop the jet.
+            write(*,*) 'Need to define in the water properties input file the temperature property'
+            stop 'ModifyHydroMohidJet - ModuleHydrodynamic - ERR10'
         endif
         
 
@@ -50555,10 +50562,10 @@ do5:            do i = ILB, IUB
             Salinity3D => Me%External_Var%Salinity
 
         else
-            if (STAT_CALL /= SUCCESS_) then
-                write(*,*) 'Need to define in the waproperties input file the salinity property'
-                stop 'ModifyHydroMohidJet - ModuleHydrodynamic - ERR20'
-            endif
+            ![CODE] Same as the temperature test: stop when salinity is absent,
+            !without looking at a leftover STAT_CALL.
+            write(*,*) 'Need to define in the water properties input file the salinity property'
+            stop 'ModifyHydroMohidJet - ModuleHydrodynamic - ERR20'
         endif
 
 
@@ -50598,7 +50605,13 @@ do5:            do i = ILB, IUB
                                                     STAT                = STAT_CALL)
                     if (STAT_CALL /= SUCCESS_) then
                         stop 'ModifyHydroMohidJet - ModuleHydrodynamic - ERR90'
-                    endif        
+                    endif
+
+                    ![CODE] The discharge salinity and temperature were read and
+                    !then discarded. The near field kept the values already stored
+                    !on the jet, so the port time series never reached MohidJet.
+                    Me%MohidJet%Jetx(dis)%Salinity    = DischargeSal
+                    Me%MohidJet%Jetx(dis)%Temperature = DischargeTemp
                     
                     I = Me%MohidJet%Jetx(dis)%I
                     J = Me%MohidJet%Jetx(dis)%J

@@ -21374,7 +21374,10 @@ dn:         do n=1, nCells
                         kaux = FromDepth_2_layer(Me%ExternalVar%SZZ, Me%ExternalVar%OpenPoints3D, &
                                                  i, j, KLB, KUB, Depth_max, FixReferential)
 
-                        if (kaux >= kmin .or. kaux <= kmax) then
+                        ![CODE] The old .or. accepted almost every layer, so the
+                        !uniform discharge ignored its own vertical window.
+                        !Keep the layer only when it lies inside [kmin, kmax].
+                        if (kaux >= kmin .and. kaux <= kmax) then
                             kmin = kaux
                         endif
 
@@ -21386,7 +21389,7 @@ dn:         do n=1, nCells
                         kaux = FromDepth_2_layer(Me%ExternalVar%SZZ, Me%ExternalVar%OpenPoints3D, &
                                                  i, j, KLB, KUB, Depth_min, FixReferential)
 
-                        if (kaux >= kmin .or. kaux <= kmax) then
+                        if (kaux >= kmin .and. kaux <= kmax) then
                             kmax = kaux
                         endif
 
