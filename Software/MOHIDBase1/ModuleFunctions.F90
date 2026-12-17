@@ -10642,7 +10642,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
      !-----------------------------------------------------------------------------------
 
     subroutine ComputeAdvection1D_TVD_SuperBee(ilb, iub, dt, du, Prop, Q, V, ComputePoints, &
-    D_flux, E_flux)
+    D_flux, E_flux, Limiter)
 
         !Arguments---------------------------------------------------
         real(8), dimension(:), intent(IN)  :: Q, V
@@ -10652,6 +10652,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
         integer,               intent(IN)  :: ilb, iub
 
         real,    dimension(:), intent(OUT) :: D_flux, E_flux
+        integer, optional,     intent(IN)  :: Limiter   !VanLeer or SuperBee (default)
         !Local-------------------------------------------------------
         real(8), dimension(4)              :: V4
         real,    dimension(4)              :: CFace, Prop4, du4
@@ -10677,7 +10678,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
                     du4  (1) = du  (i-2);du4  (2) = du  (i-1);du4  (3) = du  (i);du4  (4) = du  (i+1);
                                          V4   (2) = V   (i-1);V4   (3) = V   (i)
 
-                    call ComputeAdvectionFace_TVD_Superbee(Prop4, V4, du4, dt, QFace, CFace)
+                    call ComputeAdvectionFace_TVD_Superbee(Prop4, V4, du4, dt, QFace, CFace, Limiter)
 
                     D_Flux(i) = QFace * CFace(2)
                     E_Flux(i) = QFace * CFace(3)
@@ -10689,7 +10690,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
 
     !---------------------------------------------------------------------------------------------
     subroutine ComputeAdvection1D_TVD_SuperBee_2(ilb, iub, dt, du, Prop, Q, V, ComputePoints, &
-    D_flux, E_flux)
+    D_flux, E_flux, Limiter)
 
         !Arguments---------------------------------------------------
         real(8), dimension(:), intent(IN)  :: Q, V
@@ -10699,6 +10700,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
         integer,               intent(IN)  :: ilb, iub
 
         real,    dimension(:), intent(OUT) :: D_flux, E_flux
+        integer, optional,     intent(IN)  :: Limiter   !VanLeer or SuperBee (default)
         !Local-------------------------------------------------------
         real(8), dimension(4)              :: V4
         real,    dimension(4)              :: CFace, Prop4, du4
@@ -10721,7 +10723,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
                         Prop4(1) = Prop(i-2); Prop4(2) = Prop(i-1); Prop4(3) = Prop(i)
                         du4  (1) = du  (i-2); du4  (2) = du  (i-1); du4  (3) = du  (i)
 
-                        call ComputeAdvectionFace_TVD_Superbee_1(Prop4, V4, du4, dt, QFace, CFace)
+                        call ComputeAdvectionFace_TVD_Superbee_1(Prop4, V4, du4, dt, QFace, CFace, Limiter)
 
                         D_Flux(i) = QFace * CFace(2)
                         E_Flux(i) = QFace * CFace(3)
@@ -10736,7 +10738,7 @@ i1:         if (ComputePoints(i-1) == Compute .and. ComputePoints(i) == Compute)
                         Prop4(2) = Prop(i-1); Prop4(3) = Prop(i); Prop4(4) = Prop(i+1)
                         du4  (2) = du  (i-1); du4  (3) = du  (i); du4  (4) = du  (i+1)
 
-                        call ComputeAdvectionFace_TVD_Superbee_2(Prop4, V4, du4, dt, QFace, CFace)
+                        call ComputeAdvectionFace_TVD_Superbee_2(Prop4, V4, du4, dt, QFace, CFace, Limiter)
 
                         D_Flux(i) = QFace * CFace(2)
                         E_Flux(i) = QFace * CFace(3)
@@ -10942,7 +10944,7 @@ i5:         if      (TVD_Limitation == MinMod) then
 
     end subroutine ComputeAdvectionFace
 
-    subroutine ComputeAdvectionFace_TVD_Superbee(Prop, V, du, dt, QFace, CFace)
+    subroutine ComputeAdvectionFace_TVD_Superbee(Prop, V, du, dt, QFace, CFace, Limiter)
 
         !Arguments---------------------------------------------------
 
@@ -10951,6 +10953,7 @@ i5:         if      (TVD_Limitation == MinMod) then
         real   ,               intent(IN)   :: dt
         real(8),               intent(IN)   :: QFace
         real,   dimension(4) , intent(OUT)  :: CFace
+        integer, optional,     intent(IN)   :: Limiter   !VanLeer or SuperBee (default)
 
         !Local-------------------------------------------------------
         real                                :: Cr, Theta, dC, r
@@ -10981,7 +10984,20 @@ i5:         if      (TVD_Limitation == MinMod) then
 
             r = (Prop(2)-Prop(1))/ ((du(2) + du(1)) * dC)
 
-            Theta = max(0.,min(1.,2.*r),min(r, 2.))
+            if (present(Limiter)) then
+                if (Limiter == VanLeer) then
+                    !VanLeer (same expression as in ComputeAdvection1D_V2)
+                    if (r<0) then
+                        Theta = 0.
+                    else
+                        Theta = 2.*r/(1+r)
+                    endif
+                else
+                    Theta = max(0.,min(1.,2.*r),min(r, 2.))
+                endif
+            else
+                Theta = max(0.,min(1.,2.*r),min(r, 2.))
+            endif
 
             Theta = 0.5 * Theta * (1. - abs(Cr))
 
@@ -11004,7 +11020,20 @@ i5:         if      (TVD_Limitation == MinMod) then
 
             r = (Prop(3)-Prop(4))/ ((du(3) + du(4)) * dC)
 
-            Theta = max(0.,min(1.,2.*r),min(r, 2.))
+            if (present(Limiter)) then
+                if (Limiter == VanLeer) then
+                    !VanLeer (same expression as in ComputeAdvection1D_V2)
+                    if (r<0) then
+                        Theta = 0.
+                    else
+                        Theta = 2.*r/(1+r)
+                    endif
+                else
+                    Theta = max(0.,min(1.,2.*r),min(r, 2.))
+                endif
+            else
+                Theta = max(0.,min(1.,2.*r),min(r, 2.))
+            endif
 
             Theta = 0.5 * Theta * (1. - abs(Cr))
         endif
@@ -11014,7 +11043,7 @@ i5:         if      (TVD_Limitation == MinMod) then
 
     end subroutine ComputeAdvectionFace_TVD_Superbee
 
-    subroutine ComputeAdvectionFace_TVD_Superbee_1(Prop, V, du, dt, QFace, CFace)
+    subroutine ComputeAdvectionFace_TVD_Superbee_1(Prop, V, du, dt, QFace, CFace, Limiter)
 
         !Arguments---------------------------------------------------
 
@@ -11023,6 +11052,7 @@ i5:         if      (TVD_Limitation == MinMod) then
         real   ,               intent(IN)   :: dt
         real(8),               intent(IN)   :: QFace
         real,   dimension(4) , intent(OUT)  :: CFace
+        integer, optional,     intent(IN)   :: Limiter   !VanLeer or SuperBee (default)
 
         !Local-------------------------------------------------------
         real                                :: Cr, Theta, dC, r
@@ -11043,7 +11073,20 @@ i5:         if      (TVD_Limitation == MinMod) then
         !r = (Prop(2)-Prop(1))/ ((du(2) + du(1)) * dC)
         r = (Prop(2)-Prop(1))/ (du(2) + du(1))/ dC
 
-        Theta = max(0.,min(1.,2.*r),min(r, 2.))
+        if (present(Limiter)) then
+            if (Limiter == VanLeer) then
+                !VanLeer (same expression as in ComputeAdvection1D_V2)
+                if (r<0) then
+                    Theta = 0.
+                else
+                    Theta = 2.*r/(1+r)
+                endif
+            else
+                Theta = max(0.,min(1.,2.*r),min(r, 2.))
+            endif
+        else
+            Theta = max(0.,min(1.,2.*r),min(r, 2.))
+        endif
 
         Theta = 0.5 * Theta * (1. - abs(Cr))
 
@@ -11053,7 +11096,7 @@ i5:         if      (TVD_Limitation == MinMod) then
     end subroutine ComputeAdvectionFace_TVD_Superbee_1
 
 
-    subroutine ComputeAdvectionFace_TVD_Superbee_2(Prop, V, du, dt, QFace, CFace)
+    subroutine ComputeAdvectionFace_TVD_Superbee_2(Prop, V, du, dt, QFace, CFace, Limiter)
 
         !Arguments---------------------------------------------------
 
@@ -11062,6 +11105,7 @@ i5:         if      (TVD_Limitation == MinMod) then
         real   ,               intent(IN)   :: dt
         real(8),               intent(IN)   :: QFace
         real,   dimension(4) , intent(OUT)  :: CFace
+        integer, optional,     intent(IN)   :: Limiter   !VanLeer or SuperBee (default)
 
         !Local-------------------------------------------------------
         real                                :: Cr, Theta, dC, r
@@ -11082,7 +11126,20 @@ i5:         if      (TVD_Limitation == MinMod) then
         !r = (Prop(3)-Prop(4))/ ((du(3) + du(4)) * dC)
         r = (Prop(3)-Prop(4))/ (du(3) + du(4))/ dC
 
-        Theta = max(0.,min(1.,2.*r),min(r, 2.))
+        if (present(Limiter)) then
+            if (Limiter == VanLeer) then
+                !VanLeer (same expression as in ComputeAdvection1D_V2)
+                if (r<0) then
+                    Theta = 0.
+                else
+                    Theta = 2.*r/(1+r)
+                endif
+            else
+                Theta = max(0.,min(1.,2.*r),min(r, 2.))
+            endif
+        else
+            Theta = max(0.,min(1.,2.*r),min(r, 2.))
+        endif
 
         Theta = 0.5 * Theta * (1. - abs(Cr))
 

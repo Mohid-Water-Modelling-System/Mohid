@@ -25133,7 +25133,8 @@ cd4:        if (ColdPeriod <= DT_RunPeriod) then
 
             if (Me%ComputeOptions%VerticalAdvection) then
                 if (Me%ComputeOptions%AdvectionMethodV == P2_TVD) then
-                    if (Me%ComputeOptions%TVD_LimV == SuperBee) UseOptimizedRoutine = .true.
+                    if (Me%ComputeOptions%TVD_LimV == SuperBee .or.                 &
+                        Me%ComputeOptions%TVD_LimV == VanLeer) UseOptimizedRoutine = .true.
                 endif
 
                 if (UseOptimizedRoutine) then
@@ -33161,7 +33162,8 @@ do6 :           do  i = ILB, IUB
          GoforOptimized = .false.
         if ( .not. Me%CyclicBoundary%ON) then
             if (Me%ComputeOptions%AdvectionMethodH == P2_TVD) then
-                if (Me%ComputeOptions%TVD_LimH == SuperBee) GoforOptimized = .true.
+                if (Me%ComputeOptions%TVD_LimH == SuperBee .or.                 &
+                    Me%ComputeOptions%TVD_LimH == VanLeer) GoforOptimized = .true.
             endif
         endif
 
@@ -33370,7 +33372,8 @@ do6 :           do  i = ILB, IUB
                     Vel4(1) = Velocity_V_Old(i-2, j, k); Vel4(2) = Velocity_V_Old(i-1, j, k);
                     Vel4(3) = Velocity_V_Old(i  , j, k); Vel4(4) = Velocity_V_Old(i+1, j, k);
 
-                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace)
+                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace, &
+                        Limiter = Me%ComputeOptions%TVD_LimH)
 
                     Me%Aux3DFlux(i, j, k) = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *   &
                                             FaceFlux_WestSouth ![m/s*m^3/s]
@@ -33382,7 +33385,8 @@ do6 :           do  i = ILB, IUB
                     Vel4(1) = Velocity_V_Old(i-2, j, k); Vel4(2) = Velocity_V_Old(i-1, j, k);
                     Vel4(3) = Velocity_V_Old(i  , j, k); Vel4(4) = Velocity_V_Old(i+1, j, k);
 
-                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace)
+                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace, &
+                        Limiter = Me%ComputeOptions%TVD_LimH)
 
                     Me%Aux3DFlux(i, j, k) = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *   &
                                             FaceFlux_WestSouth ![m/s*m^3/s]
@@ -33463,7 +33467,8 @@ do6 :           do  i = ILB, IUB
                     Vel4(1) = Velocity_U_Old(i, j-2, k); Vel4(2) = Velocity_U_Old(i, j-1, k);
                     Vel4(3) = Velocity_U_Old(i, j  , k); Vel4(4) = Velocity_U_Old(i, j+1, k);
 
-                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace)
+                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace, &
+                        Limiter = Me%ComputeOptions%TVD_LimH)
 
                     Me%Aux3DFlux(i, j, k) = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *     &
                                         FaceFlux_WestSouth ![m/s*m^3/s]
@@ -33476,7 +33481,8 @@ do6 :           do  i = ILB, IUB
                     Vel4(1) = Velocity_U_Old(i, j-2, k); Vel4(2) = Velocity_U_Old(i, j-1, k);
                     Vel4(3) = Velocity_U_Old(i, j  , k); Vel4(4) = Velocity_U_Old(i, j+1, k);
 
-                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace)
+                    call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, FaceFlux_WestSouth, CFace, &
+                        Limiter = Me%ComputeOptions%TVD_LimH)
 
                     Me%Aux3DFlux(i, j, k) = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *     &
                                         FaceFlux_WestSouth ![m/s*m^3/s]
@@ -33568,7 +33574,8 @@ do6 :           do  i = ILB, IUB
         GoforOptimized = .false.
         if ( .not. Me%CyclicBoundary%ON) then
             if (Me%ComputeOptions%AdvectionMethodH == P2_TVD) then
-                if (Me%ComputeOptions%TVD_LimH == SuperBee) GoforOptimized = .true.
+                if (Me%ComputeOptions%TVD_LimH == SuperBee .or.                 &
+                    Me%ComputeOptions%TVD_LimH == VanLeer) GoforOptimized = .true.
             endif
         endif
 
@@ -33823,7 +33830,8 @@ do6 :           do  i = ILB, IUB
                                 Vel4(3) = Velocity_V_Old(i, j  , k); Vel4(4) = Velocity_V_Old(i, j+1, k)
 
                                 call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT, &
-                                    FaceFlux_SouthWest, CFace)
+                                    FaceFlux_SouthWest, CFace, &
+                                        Limiter = Me%ComputeOptions%TVD_LimH)
 
                                 Me%Aux3DFlux(i, j, k) = dble(Vel4(2) * CFace(2) + Vel4(3) * CFace(3)) *   &
                                                     FaceFlux_SouthWest ![m/s*m^3/s]
@@ -33916,7 +33924,8 @@ do6 :           do  i = ILB, IUB
                                 Vel4(3) = Velocity_U_Old(i  , j, k); Vel4(4) = Velocity_U_Old(i+1, j, k);
 
                                 call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,    &
-                                                          FaceFlux_SouthWest, CFace)
+                                                          FaceFlux_SouthWest, CFace, &
+                                                              Limiter = Me%ComputeOptions%TVD_LimH)
 
                                 Me%Aux3DFlux(i, j, k) = dble(Vel4(2) * CFace(2) + Vel4(3) * CFace(3)) * &
                                                         FaceFlux_SouthWest ![m/s*m^3/s]
@@ -46714,7 +46723,8 @@ dok1:           do  k = Kbottom + 1, KUB
                             du4(3) = Area_V(i, j, k    ) / DXX(i, j); du4(4) = Area_V(i, j, k + 1) / DXX(i, j);
 
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                   Face_Flux, CFace)
+                                                                   Face_Flux, CFace, &
+                                                                       Limiter = Me%ComputeOptions%TVD_LimV)
 
                             CFace2_x_FaceFlux_x_DT = CFace(2) * Face_Flux * Me%Velocity%DT
                             CFace3_x_FaceFlux_x_DT = CFace(3) * Face_Flux * Me%Velocity%DT
@@ -46768,7 +46778,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                             !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                   Face_Flux, CFace)
+                                                                   Face_Flux, CFace, &
+                                                                       Limiter = Me%ComputeOptions%TVD_LimV)
 
                             CFace2_x_FaceFlux_x_DT = CFace(2) * Face_Flux * Me%Velocity%DT
                             CFace3_x_FaceFlux_x_DT = CFace(3) * Face_Flux * Me%Velocity%DT
@@ -46868,7 +46879,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                             !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                    Face_Flux, CFace)
+                                                                    Face_Flux, CFace, &
+                                                                        Limiter = Me%ComputeOptions%TVD_LimV)
 
                             CFace2_x_FaceFlux_x_DT = CFace(2) * Face_Flux * Me%Velocity%DT
                             CFace3_x_FaceFlux_x_DT = CFace(3) * Face_Flux * Me%Velocity%DT
@@ -46921,7 +46933,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                             !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                    Face_Flux, CFace)
+                                                                    Face_Flux, CFace, &
+                                                                        Limiter = Me%ComputeOptions%TVD_LimV)
 
                             CFace2_x_FaceFlux_x_DT = CFace(2) * Face_Flux * Me%Velocity%DT
                             CFace3_x_FaceFlux_x_DT = CFace(3) * Face_Flux * Me%Velocity%DT
@@ -47018,7 +47031,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                             !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                   Face_Flux, CFace)
+                                                                   Face_Flux, CFace, &
+                                                                       Limiter = Me%ComputeOptions%TVD_LimV)
 
                             MomentumFlux = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *     &
                                                 Face_Flux ![m/s*m^3/s]
@@ -47073,7 +47087,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                             !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                   Face_Flux, CFace)
+                                                                   Face_Flux, CFace, &
+                                                                       Limiter = Me%ComputeOptions%TVD_LimV)
 
                             MomentumFlux = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *     &
                                                 Face_Flux ![m/s*m^3/s]
@@ -47163,7 +47178,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                         !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                   Face_Flux, CFace)
+                                                                   Face_Flux, CFace, &
+                                                                       Limiter = Me%ComputeOptions%TVD_LimV)
 
                             MomentumFlux = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *     &
                                                 Face_Flux ![m/s*m^3/s]
@@ -47211,7 +47227,8 @@ dok1:           do  k = Kbottom + 1, KUB
 
                         !griflet: here all the variables are private including, the statically allocated arrays.
                             call ComputeAdvectionFace_TVD_Superbee(Vel4, V4, du4, Me%Velocity%DT,            &
-                                                                   Face_Flux, CFace)
+                                                                   Face_Flux, CFace, &
+                                                                       Limiter = Me%ComputeOptions%TVD_LimV)
 
                             MomentumFlux = dble(Vel4(2) * CFace(2)  + Vel4(3) * CFace(3)) *     &
                                                 Face_Flux ![m/s*m^3/s]

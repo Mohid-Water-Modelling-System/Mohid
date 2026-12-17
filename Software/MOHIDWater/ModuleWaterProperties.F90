@@ -14707,6 +14707,7 @@ cd2:    if (PropertySon%SubModel%InterpolTime) then
         type (T_Property), pointer              :: Property
         type (T_Time)                           :: Actual
         real                                    :: ImpExp_AdvXX, ImpExp_AdvYY, firstSchmidt
+        integer                                 :: firstTVDLim
         integer                                 :: ILB, IUB, JLB, JUB, KLB, KUB
         integer                                 :: I, J, K
         integer, pointer, dimension(:,:,:)      :: OpenPoints3D
@@ -14759,6 +14760,7 @@ cd2:    if (PropertySon%SubModel%InterpolTime) then
         endif
         !check is schmidt is equal for all property
         firstSchmidt = Property%evolution%Advec_Difus_Parameters%SchmidtNumberH
+        firstTVDLim  = Property%evolution%Advec_Difus_Parameters%TVDLimitationH
         OptimizeFlag = .true.
         do while (associated(Property))
             if (Property%Evolution%AdvectionDiffusion) then
@@ -14768,8 +14770,12 @@ cd2:    if (PropertySon%SubModel%InterpolTime) then
                 if (Property%evolution%Advec_Difus_Parameters%NullDif)                        OptimizeFlag = .false.
                 if (Property%evolution%Advec_Difus_Parameters%AdvMethodH /= P2_TVD)           OptimizeFlag = .false.
                 if (Property%evolution%Advec_Difus_Parameters%AdvMethodV /= P2_TVD)           OptimizeFlag = .false.
-                if (Property%evolution%Advec_Difus_Parameters%TVDLimitationH /= SuperBee)     OptimizeFlag = .false.
-                if (Property%evolution%Advec_Difus_Parameters%TVDLimitationV /= SuperBee)     OptimizeFlag = .false.
+                !fast TVD path: SuperBee or VanLeer, the same in H and V and for all the properties
+                if (Property%evolution%Advec_Difus_Parameters%TVDLimitationH /= SuperBee .and.   &
+                    Property%evolution%Advec_Difus_Parameters%TVDLimitationH /= VanLeer)          OptimizeFlag = .false.
+                if (Property%evolution%Advec_Difus_Parameters%TVDLimitationV /=                  &
+                    Property%evolution%Advec_Difus_Parameters%TVDLimitationH)                     OptimizeFlag = .false.
+                if (Property%evolution%Advec_Difus_Parameters%TVDLimitationH /= firstTVDLim)      OptimizeFlag = .false.
                 if (Property%evolution%Advec_Difus_Parameters%AdvectionNudging)               OptimizeFlag = .false.
             endif
 

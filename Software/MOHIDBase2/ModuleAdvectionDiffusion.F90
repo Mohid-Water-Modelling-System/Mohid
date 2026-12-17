@@ -2989,7 +2989,8 @@ st:     if (Me%State%VertAdv) then
                                                 Me%ExternalVar%VolumeZ      (i,j,:),        & 
                                                 Me%ExternalVar%OpenPoints3D (i,j,:),        &
                                                 Me%COEF3_VertAdv%D_flux (i,j,:),            &
-                                                Me%COEF3_VertAdv%E_flux(i,j,:))                                
+                                                Me%COEF3_VertAdv%E_flux(i,j,:), &
+                                            Limiter = Me%ExternalVar%TVDLimitationV)                                
                     endif
                 end do
                 end do
@@ -4423,7 +4424,8 @@ st:     if (Me%State%HorAdv) then
                                             Me%ExternalVar%Wflux_X      (i,:,k),                                  &
                                             Me%ExternalVar%VolumeZ      (i,:,k),                                  & 
                                             Me%ExternalVar%OpenPoints3D (i,:,k),                                  &
-                                            Me%COEF3_HorAdvXX%D_flux(i,:,k), Me%COEF3_HorAdvXX%E_flux(i,:,k))
+                                            Me%COEF3_HorAdvXX%D_flux(i,:,k), Me%COEF3_HorAdvXX%E_flux(i,:,k), &
+                                            Limiter = Me%ExternalVar%TVDLimitationH)
                 end do
                 !$OMP END DO
                 end do
@@ -4793,7 +4795,8 @@ st:     if (Me%State%HorAdv) then
                                             Me%ExternalVar%Wflux_Y      (:,j,k),                                  &
                                             Me%ExternalVar%VolumeZ      (:,j,k),                                  & 
                                             Me%ExternalVar%OpenPoints3D (:,j,k),                                  &
-                                            Me%COEF3_HorAdvYY%D_flux(:,j,k), Me%COEF3_HorAdvYY%E_flux(:,j,k))
+                                            Me%COEF3_HorAdvYY%D_flux(:,j,k), Me%COEF3_HorAdvYY%E_flux(:,j,k), &
+                                            Limiter = Me%ExternalVar%TVDLimitationH)
                 end do
                 !$OMP END DO
                 end do
