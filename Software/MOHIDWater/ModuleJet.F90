@@ -7,8 +7,8 @@
 ! MODULE        : Jet
 ! URL           : http://www.mohid.com
 ! AFFILIATION   : IST/MARETEC, Marine Modelling Group
-! DATE          : May 2003
-! REVISION      : Frank Braunschweig - v4.0
+! DATE          : Dec 2026
+! REVISION      : Paulo Leitao
 ! DESCRIPTION   : Module which calculates the near field of an submarine outfall
 !------------------------------------------------------------------------------
 !
@@ -36,8 +36,16 @@ Module ModuleJet
 !    !DESCRIPTION: 
 !     This model is responsible to compute the initial dilution of a submarine jet
  
-! !REVISION HISTORY: 
-!    
+! !REVISION HISTORY:
+!   Dec 2026 (P. Leitao) - review split in four cumulative stages, A to D.
+!   Tags: [CODE] bug, guard or control flow; [NUMERICAL] discrete formula,
+!   scale or coefficient; [CONCEPT] physical picture; [EXPERIMENTAL] optional.
+!   Stage A - code fixes only. Results unchanged for normal runs.
+!     [CODE] FoundLayer initialised before the layer search (FIELD3D).
+!     [CODE] Zero port flow: the plume stays at the port, no 0/0.
+!     [CODE] Zero denominators in the time step are replaced by MAX_DT.
+!     [CODE] InitialVolume = 0 keeps dilution at 1.
+!     [CODE] PARAMETERIZATION error message (MOHIDJET is not implemented).
 !
 ! !FILES USED:   
 !   Do not use any file. All the files are defined by the client module (ModuleLagrangian)
@@ -668,8 +676,9 @@ if0 :   if (ready_ .EQ. OFF_ERR_) then
         else if (StringAux == Char_JETLAG) then
 
             Me%NumericalOptions%Parametrization = JETLAG
-
         else
+            ![CODE] MOHIDJET is not implemented. Say so before stopping.
+            write(*,*) 'PARAMETERIZATION accepts only CORJET or JETLAG'
             stop 'ReadJetData - ModuleJet - ERR17'
         endif
 
@@ -1324,19 +1333,32 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
 
         Me%Evolution%InversionZ   = .false.
 
-        Call LocalAmbientProp    
-        Call AuxiliarVectors     
-        Call ShearEntrainmentCoef
-        Call ComputeInitialDt    
+        Call LocalAmbientProp
+        Call AuxiliarVectors
 
-        
+        ![CODE] No port flow: nothing is discharged and the entrainment
+        !denominators are zero. ComputeStationaryPlume leaves the plume at the port.
+        if (Me%Port%VelModulus <= 1.e-6) then
+            Me%Evolution%SigmaS = 0.055
+            Me%Evolution%DT     = 0.
+        else
+            Call ShearEntrainmentCoef
+            Call ComputeInitialDt
+        endif
 
-        !Me%Evolution%Volume        = Me%Port%Flow * Me%Evolution%dt
-        PortArea                   = Pi * (Me%Port%Diameter/2)**2
-        Me%Evolution%Volume        = Me%Port%VelModulus * PortArea * Me%Evolution%dt
-        Me%Evolution%Thickness     = Me%Port%VelModulus * Me%Evolution%dt
-        Me%Evolution%InitialVolume = Me%Evolution%Volume
-        Me%Evolution%ContactArea   = Pi * Me%Port%Diameter * Me%Evolution%Thickness
+        if (Me%Evolution%DT <= 0.) then
+            Me%Evolution%Volume        = 0.
+            Me%Evolution%InitialVolume = 0.
+            Me%Evolution%Thickness     = 0.
+            Me%Evolution%ContactArea   = 0.
+        else
+            !Me%Evolution%Volume        = Me%Port%Flow * Me%Evolution%dt
+            PortArea                   = Pi * (Me%Port%Diameter/2)**2
+            Me%Evolution%Volume        = Me%Port%VelModulus * PortArea * Me%Evolution%dt
+            Me%Evolution%Thickness     = Me%Port%VelModulus * Me%Evolution%dt
+            Me%Evolution%InitialVolume = Me%Evolution%Volume
+            Me%Evolution%ContactArea   = Pi * Me%Port%Diameter * Me%Evolution%Thickness
+        endif
 
         Me%Evolution%Dilution      = 1
 
@@ -1375,6 +1397,26 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         Me%Evolution%EndRun = .false.
 
         Me%Evolution%Time = 0
+
+        ![CODE] No port flow. EndRun alone does not leave the loop (the test also
+        !requires RUN_MIN_PERIOD), so the clock is set to that period and the
+        !routine returns. One trajectory call with DT = 0 fills the location and
+        !section variables, and one output line is written.
+        if (Me%Port%VelModulus <= 1.e-6) then
+            Me%Evolution%DT         = 0.
+            call Plumetrajectory
+            Me%Evolution%EndRun     = .true.
+            Me%Evolution%EndRunType = "Zero port flow. Plume stays at the port"
+            Me%Evolution%Time       = Me%NumericalOptions%MinSimulationPeriod
+            if (Me%OutPut%OK) then
+                if (Me%OutPut%FormatType == JET) then
+                    call JetOutPut
+                else if (Me%OutPut%FormatType == CLOUD) then
+                    call CloudOutPut_V2
+                endif
+            endif
+            return
+        endif
 
         do while (.not. Me%Evolution%EndRun .or.                                     &
                    Me%Evolution%Time < Me%NumericalOptions%MinSimulationPeriod)
@@ -1437,6 +1479,10 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         Ksurface = Me%Ambient%SurfaceLayer
 
         if (Me%Ambient%LocalType == Field3D) then
+
+            ![CODE] FoundLayer was used before it was set. A stale .true.
+            !accepted whatever K the loop left behind.
+            FoundLayer = .false.
 
             do K = Me%Ambient%BottomLayer, Me%Ambient%SurfaceLayer
 
@@ -1653,15 +1699,22 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
     subroutine ComputeInitialDt
 
         !Arguments-------------------------------------------------------------
-           
+
         !Local-----------------------------------------------------------------
-        
+        real :: Den
         !----------------------------------------------------------------------
 
-
-        Me%Evolution%DT = Me%NumericalOptions%MaxDV / 100 * Me%Evolution%Diameter &
-                              / 4 / (Me%Evolution%SigmaS * Me%Evolution%DVel + SigmaD * Me%Evolution%AmbientModulusN)
-
+        ![CODE] A zero denominator used to make DT infinite. It is now MAX_DT,
+        !and DT is capped at MAX_DT.
+        Den = Me%Evolution%SigmaS * Me%Evolution%DVel + SigmaD * Me%Evolution%AmbientModulusN
+        if (Den > 1.e-12) then
+            Me%Evolution%DT = Me%NumericalOptions%MaxDV / 100 * Me%Evolution%Diameter / 4 / Den
+        else
+            Me%Evolution%DT = Me%NumericalOptions%MaxDT
+        endif
+        if (Me%Evolution%DT > Me%NumericalOptions%MaxDT) then
+            Me%Evolution%DT = Me%NumericalOptions%MaxDT
+        endif
 
     end subroutine
 
@@ -1739,7 +1792,12 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         Me%Evolution%Volume    = Me%Evolution%VolumeOld + Me%Evolution%DV
 
         Me%Evolution%Dilution_old = Me%Evolution%Dilution
-        Dilution                    = Me%Evolution%Volume / Me%Evolution%InitialVolume
+        ![CODE] A stopped port has InitialVolume = 0. Keep dilution at 1.
+        if (Me%Evolution%InitialVolume > 0.) then
+            Dilution = Me%Evolution%Volume / Me%Evolution%InitialVolume
+        else
+            Dilution = 1.
+        endif
         Me%Evolution%Dilution       = Dilution
 
     end subroutine VolumeVariation
@@ -2117,8 +2175,15 @@ i2:     if (Me%Evolution%VertBoundContact) then
 
 
 
-        Me%Evolution%DT = Me%Evolution%Volume * Me%NumericalOptions%MaxDV / 100 / &
-                         (Me%Evolution%ShearEntrainment + Me%Evolution%DragEntrainment)
+        ![CODE] DT = Volume * (MAX_DV/100) / entrainment. When the entrainment
+        !or the volume is zero the old division blew up. Use MAX_DT instead.
+        if ((Me%Evolution%ShearEntrainment + Me%Evolution%DragEntrainment) > 1.e-12 .and. &
+            Me%Evolution%Volume > 0.) then
+            Me%Evolution%DT = Me%Evolution%Volume * Me%NumericalOptions%MaxDV / 100 / &
+                             (Me%Evolution%ShearEntrainment + Me%Evolution%DragEntrainment)
+        else
+            Me%Evolution%DT = Me%NumericalOptions%MaxDT
+        endif
 
         If (Me%Evolution%DT > Me%NumericalOptions%MaxDT) Then
 
