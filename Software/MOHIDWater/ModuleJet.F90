@@ -46,6 +46,19 @@ Module ModuleJet
 !     [CODE] Zero denominators in the time step are replaced by MAX_DT.
 !     [CODE] InitialVolume = 0 keeps dilution at 1.
 !     [CODE] PARAMETERIZATION error message (MOHIDJET is not implemented).
+!   Stage B - CorJet in still water (recommended for merge).
+!     [NUMERICAL] CorJet shear entrainment in Gaussian form, 2*pi*b*uc*alpha,
+!                 b = D/(2*sqrt(2)), uc = 2*max(V - U.e, 0). The old top-hat
+!                 form was half of this value.
+!     [NUMERICAL] CorJet local Froude keeps its sign (dense jets), floor 4.67.
+!     [CONCEPT]   CorJet starts after Jirka's zone of flow establishment.
+!                 No zone when U0 = 0 or Le = 0 (no sqrt(2) jump at zero length).
+!     [NUMERICAL] Normal ambient velocity U - (U.e)e.
+!     [NUMERICAL] Element length: acceleration uses (2 - |Vold|/|V|);
+!                 deceleration uses |V|/|Vold|. Ratios outside 0.25-4
+!                 are clamped. A drop by 2 or more is applied.
+!     Kept as before: CorJet forced entrainment, CorJet wake term, JetLag,
+!     and the surface/bottom/turn-back tests based on the port density.
 !
 ! !FILES USED:   
 !   Do not use any file. All the files are defined by the client module (ModuleLagrangian)
@@ -185,9 +198,11 @@ Module ModuleJet
     private ::          ComputeInitialDt
     private ::      ComputeStationaryPlume
     private ::          ComputeOneTimeStep
+    private ::              ApplyZoneOfFlowEstablishment
     private ::              ShearEntrainmentCoef   
     private ::              ComputeShearEntrainment
     private ::              ComputeDragEntrainment
+    private ::              CorJetExcessUc
     private ::              VolumeVariation       
     private ::              DensityVariation      
     private ::              LocalAmbientProp          
@@ -218,6 +233,10 @@ Module ModuleJet
                                                 Char_Uniform = "UNIFORM", Char_Linear = "LINEAR"
     real,                          parameter :: SigmaD       = 0.5
     real,                          parameter :: Precision    = 1e-4
+    ![NUMERICAL] Jirka (2004) pure-plume densimetric Froude. The old code
+    !floored both closures at 4.66 and dropped the sign, so a dense jet was
+    !treated as a buoyant one. CorJet now keeps the sign and uses 4.67.
+    real,                          parameter :: CorJetPlumeFroude = 4.67
 
    
     !Types---------------------------------------------------------------------
@@ -361,6 +380,9 @@ Module ModuleJet
         real                            :: y_old                        = null_real
         real                            :: z_old                        = null_real
         real                            :: Time                         = null_real
+        ![CONCEPT] Travel time already spent inside the zone of flow
+        !establishment. The Lagrangian clock starts at this value.
+        real                            :: ZofeTime                     = 0.
         real                            :: DT                           = null_real
         real                            :: ex                           = null_real
         real                            :: ey                           = null_real
@@ -1249,6 +1271,7 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         Me%Evolution%y_old                        = null_real
         Me%Evolution%z_old                        = null_real
         Me%Evolution%Time                         = null_real
+        Me%Evolution%ZofeTime                     = 0.
         Me%Evolution%DT                           = null_real
         Me%Evolution%ex                           = null_real
         Me%Evolution%ey                           = null_real
@@ -1339,9 +1362,17 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         ![CODE] No port flow: nothing is discharged and the entrainment
         !denominators are zero. ComputeStationaryPlume leaves the plume at the port.
         if (Me%Port%VelModulus <= 1.e-6) then
-            Me%Evolution%SigmaS = 0.055
-            Me%Evolution%DT     = 0.
+            Me%Evolution%SigmaS   = 0.055
+            Me%Evolution%DT       = 0.
+            Me%Evolution%ZofeTime = 0.
         else
+            ![CONCEPT] CorJet jumps across the potential core before the
+            !entrainment march. JetLag still starts at the port.
+            if (Me%NumericalOptions%Parametrization == CORJET) then
+                call ApplyZoneOfFlowEstablishment
+                call LocalAmbientProp
+                call AuxiliarVectors
+            endif
             Call ShearEntrainmentCoef
             Call ComputeInitialDt
         endif
@@ -1351,16 +1382,27 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
             Me%Evolution%InitialVolume = 0.
             Me%Evolution%Thickness     = 0.
             Me%Evolution%ContactArea   = 0.
+            Me%Evolution%Dilution      = 1.
+        else if (Me%NumericalOptions%Parametrization == CORJET) then
+            ![NUMERICAL] Dilution is the bulk flux ratio Q/Q0. InitialVolume
+            !is the port flux times DT. After the zone of establishment the
+            !element already carries Q = sqrt(2)*Q0, so dilution starts at sqrt(2).
+            PortArea                   = Pi * (Me%Port%Diameter/2)**2
+            Me%Evolution%InitialVolume = Me%Port%VelModulus * PortArea * Me%Evolution%DT
+            PortArea                   = Pi * (Me%Evolution%Diameter/2)**2
+            Me%Evolution%Volume        = Me%Evolution%VelModulus * PortArea * Me%Evolution%DT
+            Me%Evolution%Thickness     = Me%Evolution%VelModulus * Me%Evolution%DT
+            Me%Evolution%ContactArea   = Pi * Me%Evolution%Diameter * Me%Evolution%Thickness
+            Me%Evolution%Dilution      = Me%Evolution%Volume / Me%Evolution%InitialVolume
         else
-            !Me%Evolution%Volume        = Me%Port%Flow * Me%Evolution%dt
+            !JetLag: as before
             PortArea                   = Pi * (Me%Port%Diameter/2)**2
             Me%Evolution%Volume        = Me%Port%VelModulus * PortArea * Me%Evolution%dt
             Me%Evolution%Thickness     = Me%Port%VelModulus * Me%Evolution%dt
             Me%Evolution%InitialVolume = Me%Evolution%Volume
             Me%Evolution%ContactArea   = Pi * Me%Port%Diameter * Me%Evolution%Thickness
+            Me%Evolution%Dilution      = 1.
         endif
-
-        Me%Evolution%Dilution      = 1
 
         Me%Evolution%VolumeOld     = Me%Evolution%Volume        
         Me%Evolution%DV            = 0
@@ -1396,7 +1438,8 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         
         Me%Evolution%EndRun = .false.
 
-        Me%Evolution%Time = 0
+        ![CONCEPT] The march begins where the zone of establishment ended.
+        Me%Evolution%Time = Me%Evolution%ZofeTime
 
         ![CODE] No port flow. EndRun alone does not leave the loop (the test also
         !requires RUN_MIN_PERIOD), so the clock is set to that period and the
@@ -1594,7 +1637,7 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         !Arguments-------------------------------------------------------------
            
         !Local-----------------------------------------------------------------
-        real ::  AuxAngle1, AuxAngle2, VelHorz, Aux
+        real ::  VelHorz
         !real :: du, dv, dw
 
         !----------------------------------------------------------------------
@@ -1636,17 +1679,12 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         
         If (Me%Evolution%DragEntrainmentON) Then
 
-            aux = Me%Evolution%AmbientModulusT / Me%Ambient%LocalVelModulus
-
-            if (aux> 1.) aux =  1.
-            if (aux<-1.) aux = -1.
-
-            AuxAngle1 =  Acos(Aux)
-            AuxAngle2 = Pi / 2 - AuxAngle1
-
-            Me%Evolution%AmbientUn = Me%Ambient%LocalVelU * Cos(AuxAngle2)
-            Me%Evolution%AmbientVn = Me%Ambient%LocalVelV * Cos(AuxAngle2)
-            Me%Evolution%AmbientWn = Me%Ambient%LocalVelW * Cos(AuxAngle2)
+            ![NUMERICAL] Ambient velocity normal to the plume axis, U - (U.e) e.
+            !The old projection had the right modulus (|U| sin(phi)) but the
+            !direction of U, so the drag force kept an axial component.
+            Me%Evolution%AmbientUn = Me%Ambient%LocalVelU - Me%Evolution%AmbientModulusT * Me%Evolution%ex
+            Me%Evolution%AmbientVn = Me%Ambient%LocalVelV - Me%Evolution%AmbientModulusT * Me%Evolution%ey
+            Me%Evolution%AmbientWn = Me%Ambient%LocalVelW - Me%Evolution%AmbientModulusT * Me%Evolution%ez
 
             Me%Evolution%AmbientModulusN =  Sqrt(Me%Evolution%AmbientUn ** 2 +   &
                                                  Me%Evolution%AmbientVn ** 2 +   &
@@ -1661,62 +1699,198 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
 
     !--------------------------------------------------------------------------    
 
+    ![CONCEPT] Jirka (2004) eqs. (24)-(28). The potential core is not
+    !integrated. The plume is moved in a straight line over Le = 5*D0*Fr*Fb.
+    !At the end, Q = sqrt(2)*Q0 and the momentum flux is still M0, so the
+    !top-hat speed is U0/sqrt(2) and the diameter is D0*sqrt(2). Tracers are
+    !mixed with the ambient water entrained along that segment.
+    !The zone is skipped if its end point is outside the water column.
+    ![CODE] It is also skipped when U0 = 0 (ZofeTime would be 0/0) and when
+    !Le = 0 (jet bent over at the port: no sqrt(2) jump over zero length).
+    subroutine ApplyZoneOfFlowEstablishment
+
+        real    :: U0, D0, Ua, Gprime, Fo, SinPhi, CosPhi, FactorR, FactorB, Le
+        real    :: Qratio, Entrained, Zend, Zsurface, Zbottom
+        integer :: I, J
+
+        Me%Evolution%ZofeTime = 0.
+
+        U0 = Me%Evolution%VelModulus
+        D0 = Me%Evolution%Diameter
+        Ua = Me%Ambient%LocalVelModulus
+
+        if (U0 <= 1.e-6 .or. D0 <= 0.) return
+
+        if (Me%Ambient%LocalDensity > 0.) then
+            Gprime = Gravity * Me%Evolution%dro / Me%Ambient%LocalDensity
+        else
+            Gprime = 0.
+        endif
+
+        if (abs(Gprime) * D0 > 1.e-12) then
+            Fo = U0 / sqrt(abs(Gprime) * D0)
+            FactorB = 1. - exp(-2. * Fo / CorJetPlumeFroude)
+        else
+            FactorB = 1.
+        endif
+
+        if (Ua > 1.e-6) then
+            CosPhi = Me%Evolution%AmbientModulusT / Ua
+            if (CosPhi > 1.)  CosPhi = 1.
+            if (CosPhi < -1.) CosPhi = -1.
+            SinPhi = sqrt(max(0., 1. - CosPhi * CosPhi))
+            FactorR = 1. - 3.22 * SinPhi / (U0 / Ua)
+            if (FactorR < 0.) FactorR = 0.
+        else
+            FactorR = 1.
+        endif
+
+        Le = 5. * D0 * FactorR * FactorB
+
+        if (Le <= 1.e-6 * D0) return
+
+        I = Me%Ambient%I
+        J = Me%Ambient%J
+        Zsurface = Me%Ambient%SZZ(I, J, Me%Ambient%SurfaceLayer)
+        Zbottom  = Me%Ambient%SZZ(I, J, Me%Ambient%BottomLayer - 1)
+        Zend = Me%Evolution%z - Le * Me%Evolution%ez
+        if (Zend <= Zsurface .or. Zend >= Zbottom) return
+
+        Me%Evolution%x = Me%Evolution%x + Le * Me%Evolution%ex
+        Me%Evolution%y = Me%Evolution%y + Le * Me%Evolution%ey
+        Me%Evolution%z = Zend
+        Me%Evolution%ZofeTime = Le / (U0 * 0.5 * (1. + 1. / sqrt(2.)))
+
+        Qratio = sqrt(2.)
+        Entrained = Qratio - 1.
+        Me%Evolution%Salinity = (Me%Evolution%Salinity + Me%Ambient%LocalSalinity * Entrained) / Qratio
+        Me%Evolution%Temperature = (Me%Evolution%Temperature + &
+                                    Me%Ambient%LocalTemperature * Entrained) / Qratio
+        Me%Evolution%Density = SigmaUNESCO(Me%Evolution%Temperature, Me%Evolution%Salinity) &
+                               + SigmaDensityReference
+
+        Me%Evolution%Diameter   = D0 * sqrt(2.)
+        Me%Evolution%VelModulus = U0 / sqrt(2.)
+        Me%Evolution%VelU = Me%Evolution%ex * Me%Evolution%VelModulus
+        Me%Evolution%VelV = Me%Evolution%ey * Me%Evolution%VelModulus
+        Me%Evolution%VelW = Me%Evolution%ez * Me%Evolution%VelModulus
+
+    end subroutine ApplyZoneOfFlowEstablishment
+
+    !--------------------------------------------------------------------------
+    ![NUMERICAL] CorJet: Gaussian radius b = D/(2*sqrt(2)) and centreline
+    !excess speed uc = 2*max(V - U.e, 0), so volume and momentum flux match the
+    !top-hat values (uc = 2*V in still water). alpha = 0.055 +
+    !0.6*sin(theta)/Fl^2 + wake, Fl^2 = uc^2/(g'*b) floored at the pure-plume
+    !value. A dense jet keeps Fl^2 negative, which cuts entrainment on the
+    !rising branch instead of increasing it.
     subroutine ShearEntrainmentCoef
 
-        !Arguments-------------------------------------------------------------
-        
-   
         !Local-----------------------------------------------------------------
-        real ::  AuxGravity        
+        real :: b, uc, Gprime, Fl2Signed, SinTheta, PlumeTerm, WakeTerm, Ua
+        real :: AuxGravity
         !----------------------------------------------------------------------
 
-
-        ![m/s]^2 = [m/s^2*m]
-        AuxGravity = Gravity * Me%Evolution%Diameter * Me%Evolution%dro / Me%Evolution%Density
-
-        If (AuxGravity == 0) Then
-            Me%Evolution%Fl2 = 100000000.0
-        Else
-            Me%Evolution%Fl2 = Me%Evolution%VelModulus ** 2 / AuxGravity
-        end If
-        Me%Evolution%Fl2 = Max(4.66 ** 2, Me%Evolution%Fl2)
+        Ua       = Me%Ambient%LocalVelModulus
+        SinTheta = Sin(Me%Evolution%HZAngle)
+        if (Me%Ambient%LocalDensity > 0.) then
+            Gprime = Gravity * Me%Evolution%dro / Me%Ambient%LocalDensity
+        else
+            Gprime = 0.
+        endif
 
         If (Me%NumericalOptions%Parametrization == CORJET) Then
-            Me%Evolution%SigmaS = 0.055 + 0.6 * Sin(Me%Evolution%HZAngle) / Me%Evolution%Fl2 + &
-                     0.055 * Max(Me%Evolution%AmbientModulusT / Me%Evolution%VelModulus, 0.)
-            !Me%Evolution%SigmaS = 0.055 + 0.6 / 4.66 ** 2
+
+            b  = Me%Evolution%Diameter / (2. * sqrt(2.))
+            uc = CorJetExcessUc()
+            if (abs(Gprime) * b > 1.e-12 .and. uc > 1.e-8) then
+                Fl2Signed = uc ** 2 / (Gprime * b)
+            else
+                Fl2Signed = 1.e8
+            endif
+            if (abs(Fl2Signed) < CorJetPlumeFroude ** 2) then
+                if (Fl2Signed < 0.) then
+                    Fl2Signed = -CorJetPlumeFroude ** 2
+                else
+                    Fl2Signed = CorJetPlumeFroude ** 2
+                endif
+            endif
+            Me%Evolution%Fl2 = Fl2Signed
+            PlumeTerm = 0.6 * SinTheta / Fl2Signed
+
+            !Wake term as in the previous code (crossflow terms: stage C).
+            if (Me%Evolution%VelModulus > 1.e-8) then
+                WakeTerm = 0.055 * Max(Me%Evolution%AmbientModulusT / Me%Evolution%VelModulus, 0.)
+            else
+                WakeTerm = 0.
+            endif
+
+            Me%Evolution%SigmaS = 0.055 + PlumeTerm + WakeTerm
+            if (Me%Evolution%SigmaS < 0.) Me%Evolution%SigmaS = 0.
+
         ElseIf (Me%NumericalOptions%Parametrization == JETLAG) Then
-            Me%Evolution%SigmaS =  Sqrt(2.) * (0.057 + 0.554 * Sin(Me%Evolution%HZAngle) / Me%Evolution%Fl2) &
+
+            !JetLag as in the previous code (JetLag changes: stage D).
+            ![m/s]^2 = [m/s^2*m]
+            AuxGravity = Gravity * Me%Evolution%Diameter * Me%Evolution%dro / Me%Evolution%Density
+            If (AuxGravity == 0) Then
+                Me%Evolution%Fl2 = 100000000.0
+            Else
+                Me%Evolution%Fl2 = Me%Evolution%VelModulus ** 2 / AuxGravity
+            end If
+            Me%Evolution%Fl2 = Max(4.66 ** 2, Me%Evolution%Fl2)
+            Me%Evolution%SigmaS =  Sqrt(2.) * (0.057 + 0.554 * SinTheta / Me%Evolution%Fl2) &
                         * (2 * Me%Evolution%VelModulus / (Me%Evolution%VelModulus + Me%Evolution%DVel))
+
         ElseIf (Me%NumericalOptions%Parametrization == MOHIDJET) Then
 
         end If
 
-    end subroutine
+    end subroutine ShearEntrainmentCoef
+
+    !--------------------------------------------------------------------------
+
+    ![NUMERICAL] Excess centreline speed of the CorJet Gaussian. V is the
+    !absolute element speed and AmbientModulusT is U.e. uc = 2*V is the
+    !still-water limit. A negative excess is floored at zero so a jet slower
+    !than the axial current does not entrain backwards.
+    real function CorJetExcessUc()
+        CorJetExcessUc = 2. * max(Me%Evolution%VelModulus - Me%Evolution%AmbientModulusT, 0.)
+    end function CorJetExcessUc
 
     !--------------------------------------------------------------------------    
 
     subroutine ComputeInitialDt
 
-        !Arguments-------------------------------------------------------------
-
         !Local-----------------------------------------------------------------
-        real :: Den
+        real :: b, uc, Den
         !----------------------------------------------------------------------
 
-        ![CODE] A zero denominator used to make DT infinite. It is now MAX_DT,
-        !and DT is capped at MAX_DT.
-        Den = Me%Evolution%SigmaS * Me%Evolution%DVel + SigmaD * Me%Evolution%AmbientModulusN
-        if (Den > 1.e-12) then
-            Me%Evolution%DT = Me%NumericalOptions%MaxDV / 100 * Me%Evolution%Diameter / 4 / Den
+        ![NUMERICAL] CorJet step from dQ/ds = 2*pi*b*uc*alpha, so DT follows
+        !b/(alpha*uc). JetLag keeps the top-hat form D/4.
+        ![CODE] A zero denominator gives MAX_DT, and DT is capped at MAX_DT.
+        if (Me%NumericalOptions%Parametrization == CORJET) then
+            b  = Me%Evolution%Diameter / (2. * sqrt(2.))
+            uc = CorJetExcessUc()
+            Den = Me%Evolution%SigmaS * uc
+            if (Den > 1.e-12 .and. b > 0.) then
+                Me%Evolution%DT = Me%NumericalOptions%MaxDV / 100. * b / Den
+            else
+                Me%Evolution%DT = Me%NumericalOptions%MaxDT
+            endif
         else
-            Me%Evolution%DT = Me%NumericalOptions%MaxDT
+            Den = Me%Evolution%SigmaS * Me%Evolution%DVel + SigmaD * Me%Evolution%AmbientModulusN
+            if (Den > 1.e-12) then
+                Me%Evolution%DT = Me%NumericalOptions%MaxDV / 100. * Me%Evolution%Diameter / 4. / Den
+            else
+                Me%Evolution%DT = Me%NumericalOptions%MaxDT
+            endif
         endif
         if (Me%Evolution%DT > Me%NumericalOptions%MaxDT) then
             Me%Evolution%DT = Me%NumericalOptions%MaxDT
         endif
 
-    end subroutine
+    end subroutine ComputeInitialDt
 
     !--------------------------------------------------------------------------    
 
@@ -1758,13 +1932,22 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
         !Arguments-------------------------------------------------------------
            
         !Local-----------------------------------------------------------------
-        
+        real :: b, uc
         !----------------------------------------------------------------------
 
 
         If (Me%NumericalOptions%Parametrization == CORJET) Then
-            Me%Evolution%ShearEntrainment = Me%Evolution%SigmaS *                &
-            Me%Evolution%ContactArea /  Sqrt(2.) * Me%Evolution%DVel
+            ![NUMERICAL] Jirka eq. (20): dQ/ds = 2*pi*b*uc*alpha.
+            !uc = CorJetExcessUc() = 2*max(V - U.e, 0). In still water
+            !U.e = 0, so uc = 2*V and the rate is sqrt(2)*alpha*ContactArea*V,
+            !twice the old term alpha*ContactArea/sqrt(2)*DVel.
+            !In a current uc is the excess. uc = 2*V after the jet has
+            !aligned keeps the shear alive and the dilution runs away.
+            !Do not replace CorJetExcessUc() by 2*VelModulus.
+            b  = Me%Evolution%Diameter / (2. * sqrt(2.))
+            uc = CorJetExcessUc()
+            Me%Evolution%ShearEntrainment = 2. * Pi * b * uc * Me%Evolution%SigmaS * &
+                                            Me%Evolution%Thickness
         ElseIf (Me%NumericalOptions%Parametrization == JETLAG) Then
             Me%Evolution%ShearEntrainment = Me%Evolution%SigmaS *                &
             Me%Evolution%ContactArea * Me%Evolution%DVel
@@ -1885,37 +2068,42 @@ if1 :   if (ready_ .EQ. IDLE_ERR_) then
     
     subroutine ThicknessVariation
 
-
-        !Arguments-------------------------------------------------------------
-        
-   
         !Local-----------------------------------------------------------------
-        
-        real ::  K 
+        real ::  ratio, Speed, SpeedOld
         !----------------------------------------------------------------------
 
-        K = 0
+        ![NUMERICAL] Element length along the trajectory. ratio = |V_old|/|V|,
+        !clamped to 0.25-4. The old weight was the sum of |direction cosine|
+        !times (1 - component_old/component), so a diagonal discharge stretched
+        !differently from the same discharge aimed along one axis.
+        !Accelerating (ratio < 1): length *= (2 - ratio). That is the old
+        !first-order form, not |V|/|V_old|. Decelerating: length /= ratio,
+        !which is |V|/|V_old|. A drop by 2 or more is applied. The proposed
+        !K > -1 test skipped it and left the element too long.
+        ![CODE] A reversal or a speed near zero is skipped.
+        Speed    = Me%Evolution%VelModulus
+        SpeedOld = Sqrt(Me%Evolution%VelUOld ** 2 + Me%Evolution%VelVOld ** 2 + &
+                        Me%Evolution%VelWOld ** 2)
 
-        If ( Abs(Me%Evolution%VelU) > 0) Then
-            K = K + abs(Me%Evolution%ex) * (1 - Me%Evolution%VelUOld / Me%Evolution%VelU)
-        end If
+        if (Speed <= 1.e-3 .or. SpeedOld <= 1.e-3) return
 
-        If ( Abs(Me%Evolution%VelV) > 0) Then
-            K = K + abs(Me%Evolution%ey) * (1 - Me%Evolution%VelVOld / Me%Evolution%VelV)
-        end If
+        if (Me%Evolution%VelU * Me%Evolution%VelUOld + &
+            Me%Evolution%VelV * Me%Evolution%VelVOld + &
+            Me%Evolution%VelW * Me%Evolution%VelWOld <= 0.) return
 
-        If ( Abs(Me%Evolution%VelW) > 0) Then
-            K = K + abs(Me%Evolution%ez) * (1 - Me%Evolution%VelWOld / Me%Evolution%VelW)
-        end If
+        ratio = SpeedOld / Speed
+        if (ratio > 4.)   ratio = 4.
+        if (ratio < 0.25) ratio = 0.25
 
+        !Same discrete form as the proposal: (2 - ratio) when accelerating,
+        !1/ratio when decelerating.
+        if (ratio < 1.) then
+            Me%Evolution%Thickness = Me%Evolution%Thickness * (2. - ratio)
+        else
+            Me%Evolution%Thickness = Me%Evolution%Thickness / ratio
+        endif
 
-        If (K > 0) Then
-            Me%Evolution%Thickness = Me%Evolution%Thickness * (1 + K)
-        Else
-            Me%Evolution%Thickness = Me%Evolution%Thickness / (1 - K)
-        end If
-
-    end subroutine
+    end subroutine ThicknessVariation
 
     !--------------------------------------------------------------------------    
 
