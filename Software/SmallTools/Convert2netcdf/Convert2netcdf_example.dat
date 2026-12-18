@@ -1,0 +1,70 @@
+!------------------------------------------------------------------------------
+! Convert2netcdf - example input file
+! To run, copy (or rename) this file to "Convert2netcdf.dat"
+!------------------------------------------------------------------------------
+
+!HDF5 input --------------------------------------------------------------------
+HDF_FILE              : WaterProperties_1.hdf5
+HDF_SIZE_GROUP        : /Grid
+HDF_SIZE_DATASET      : WaterPoints3D
+HDF_TIME_VAR          : Time
+HDF_READ_LATLON       : 1
+HDF_READ_SIGMA        : 0
+
+!NetCDF output -----------------------------------------------------------------
+NETCDF_FILE           : WaterProperties_1.nc
+NETCDF_TITLE          : MOHID results
+NETCDF_CONVENTION     : CF-1.0
+NETCDF_VERSION        : 3.6.1
+NETCDF_HISTORY        : Converted with Convert2netcdf
+NETCDF_SOURCE         : MOHID
+NETCDF_INSTITUTION    : IST/MARETEC
+NETCDF_REFERENCES     : http://www.mohid.com/
+NETCDF_DATE           : 2026
+
+REFERENCE_TIME        : 2017 3 1 0 0 0
+CONVERT_EVERYTHING    : 1
+
+!Horizontal grid ---------------------------------------------------------------
+!1 - lat and lon written as 1D axes (only for regular lat/lon grids):
+!    the file opens georeferenced in QGIS / GDAL
+!0 - lat and lon written as 2D matrices (curvilinear grids)
+SIMPLE_GRID           : 1
+
+!Only used with HDF_READ_LATLON 1 and SIMPLE_GRID 1:
+!1 - writes the CF variable crs (WGS84, EPSG:4326) and grid_mapping in the results
+WRITE_CRS             : 1
+
+!Vertical coordinate -----------------------------------------------------------
+!Dataset (in /Grid) with the depth of the cells faces
+HDF_VERT_VAR          : VerticalZ/Vertical
+
+!Output depths in m, positive downwards from the free surface,
+!from the surface to the bottom (max 100 values, decimals allowed).
+!Remove (or comment) this keyword to keep the model layers.
+DEPTH_LAYERS          : 0 2.5 5 10 20 50 100 200 500 1000 2000 3000 4000 4500
+
+!1 - interpolate the 3D results to DEPTH_LAYERS at each instant
+!0 - DEPTH_LAYERS only replaces the depth of the model layers (number of values = KUB)
+DEPTH_LAYERS_INTERPOL : 1
+
+!1 - keep the depths of all instants in memory (VerticalZ read only once)
+!    extra memory ~ 4 bytes x IUB x JUB x KUB x instants
+!0 - read VerticalZ once per property (slower, less memory)
+DEPTH_LAYERS_CACHE    : 1
+
+!Only used without DEPTH_LAYERS:
+!1 - layers without water points in the whole domain are not written
+!0 - all model layers are written
+REMOVE_EMPTY_LAYERS   : 1
+
+!Only used without DEPTH_LAYERS:
+!0 - depth coordinate measured from the model reference level
+!1 - depth coordinate measured from the free surface (first instant)
+DEPTH_FROM_SURFACE    : 0
+
+!Only used without DEPTH_LAYERS:
+!1 - writes z(lon,lat,depth,time), the real depth of each cell at each instant
+!    (CF auxiliary coordinate; reference given by DEPTH_FROM_SURFACE)
+!0 - only the 1D depth coordinate is written
+WRITE_DEPTH_4D        : 0

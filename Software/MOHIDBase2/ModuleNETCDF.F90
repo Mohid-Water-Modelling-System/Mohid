@@ -53,6 +53,7 @@ Module ModuleNETCDF
     private :: NETCDFWriteLatLon1D_R4    
     private :: NETCDFWriteLatLon1D_R8        
     public  :: NETCDFWriteLatLon1D
+    public  :: NETCDFWriteGridMappingWGS84
     public  :: NETCDFWriteVert
     public  :: NETCDFWriteVertStag    
     public  :: NETCDFReadVert    
@@ -989,7 +990,7 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
                                            Maximum        = MaxValue,                   &
                                            MissingValue   = MissingValue_,              &
                                            Positive       = Positive,                   &
-                                           coordinates    = "lon lat")
+                                           coordinates    = trim(coordinates_))
                 !exit definition mode
                 STAT_CALL = nf90_enddef(ncid = Me%ncid)
                 if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteDataR4_2D - ModuleNETCDF - ERR03'
@@ -1117,7 +1118,7 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
                                                    Maximum        = MaxValue,                   &
                                                    MissingValue   = MissingValue_,              &
                                                    Positive       = Positive,                   &
-                                                   coordinates    = "lon lat")
+                                                   coordinates    = trim(coordinates_))
                         !exit definition mode
                         STAT_CALL = nf90_enddef(ncid = Me%ncid)
                         if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteDataR4_3D - ModuleNETCDF - ERR30'
@@ -1146,7 +1147,7 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
                                                Maximum        = MaxValue,                   &
                                                MissingValue   = MissingValue_,              &
                                                Positive       = Positive,                   &
-                                               coordinates    = "lon lat")
+                                               coordinates    = trim(coordinates_))
                     !exit definition mode
                     STAT_CALL = nf90_enddef(ncid = Me%ncid)
                     if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteDataR4_3D - ModuleNETCDF - ERR60'
@@ -1274,7 +1275,7 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
                                            Minimum        = MinValue,                   &
                                            Maximum        = MaxValue,                   &
                                            MissingValue   = MissingValue_,              &
-                                           coordinates    = "lon lat")
+                                           coordinates    = trim(coordinates_))
 
                 !exit definition mode
                 STAT_CALL = nf90_enddef(ncid = Me%ncid)
@@ -1402,7 +1403,7 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
                                            Minimum        = MinValue,                   &
                                            Maximum        = MaxValue,                   &
                                            MissingValue   = MissingValue_,              &
-                                           coordinates    = "lon lat")
+                                           coordinates    = trim(coordinates_))
                 !exit definition mode
                 STAT_CALL = nf90_enddef(ncid = Me%ncid)
                 if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteDataR8_3D - ModuleNETCDF - ERR03'
@@ -1532,7 +1533,7 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
                                            Minimum        = MinValue,                   &
                                            Maximum        = MaxValue,                   &
                                            iMissingValue  = MissingValue_,              &
-                                           coordinates    = "lon lat")
+                                           coordinates    = trim(coordinates_))
                 !exit definition mode
                 STAT_CALL = nf90_enddef(ncid = Me%ncid)
                 if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteDataI4_2D - ModuleNETCDF - ERR03'
@@ -3008,6 +3009,103 @@ cd0 :   if (ready_ .EQ. OFF_ERR_) then
 
 
     end subroutine NETCDFWriteLatLon1D_R8
+
+    !--------------------------------------------------------------------------
+
+    !Writes the CF grid mapping variable "crs" (geographic coordinates, WGS84 - EPSG:4326)
+    !and adds grid_mapping = "crs" to the variables with a coordinates attribute
+    !defined on the horizontal dimensions. Must be called after all variables are written.
+    subroutine NETCDFWriteGridMappingWGS84(NCDFID, STAT)
+
+        !Arguments-------------------------------------------------------------
+        integer                                         :: NCDFID
+        integer, optional                               :: STAT
+
+        !Local-----------------------------------------------------------------
+        character(len=*), parameter                     :: WKT_WGS84 =                                    &
+            'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,'                // &
+            'AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,'                // &
+            'AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'    // &
+            'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],AUTHORITY["EPSG","4326"]]'
+        integer, dimension(nf90_max_var_dims)           :: DimIDs
+        integer                                         :: STAT_, ready_
+        integer                                         :: STAT_CALL
+        integer                                         :: CRSVarID, VarID, nVariables, nDims
+
+        !Begin-----------------------------------------------------------------
+
+        STAT_ = UNKNOWN_
+
+        call Ready (NCDFID, ready_)
+
+        if (ready_ .EQ. IDLE_ERR_) then
+
+            !enter definition mode
+            STAT_CALL = nf90_redef(ncid = Me%ncid)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR10'
+
+            STAT_CALL = nf90_def_var(Me%ncid, "crs", NF90_INT, CRSVarID)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR20'
+
+            STAT_CALL = nf90_put_att(Me%ncid, CRSVarID, 'grid_mapping_name', 'latitude_longitude')
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR30'
+
+            STAT_CALL = nf90_put_att(Me%ncid, CRSVarID, 'longitude_of_prime_meridian', 0.d0)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR40'
+
+            STAT_CALL = nf90_put_att(Me%ncid, CRSVarID, 'semi_major_axis', 6378137.d0)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR50'
+
+            STAT_CALL = nf90_put_att(Me%ncid, CRSVarID, 'inverse_flattening', 298.257223563d0)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR60'
+
+            !crs_wkt (CF) and spatial_ref (GDAL) give the EPSG code to GIS software (e.g. QGIS)
+            STAT_CALL = nf90_put_att(Me%ncid, CRSVarID, 'crs_wkt', WKT_WGS84)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR70'
+
+            STAT_CALL = nf90_put_att(Me%ncid, CRSVarID, 'spatial_ref', WKT_WGS84)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR80'
+
+            STAT_CALL = nf90_inquire(Me%ncid, nVariables = nVariables)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR90'
+
+            do VarID = 1, nVariables
+
+                if (VarID == CRSVarID) cycle
+
+                !Only the data variables (lat, lon, ... have no coordinates attribute)
+                STAT_CALL = nf90_inquire_attribute(Me%ncid, VarID, 'coordinates')
+                if (STAT_CALL /= nf90_noerr) cycle
+
+                STAT_CALL = nf90_inquire_variable(Me%ncid, VarID, ndims = nDims, dimids = DimIDs)
+                if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR100'
+
+                if (any(DimIDs(1:nDims) == Me%Dims(1)%ID%Number) .and.                  &
+                    any(DimIDs(1:nDims) == Me%Dims(2)%ID%Number)) then
+                    STAT_CALL = nf90_put_att(Me%ncid, VarID, 'grid_mapping', 'crs')
+                    if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR110'
+                endif
+
+            enddo
+
+            !exit definition mode
+            STAT_CALL = nf90_enddef(ncid = Me%ncid)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR120'
+
+            STAT_CALL = nf90_put_var(Me%ncid, CRSVarID, 0)
+            if(STAT_CALL /= nf90_noerr) stop 'NETCDFWriteGridMappingWGS84 - ModuleNETCDF - ERR130'
+
+            STAT_ = SUCCESS_
+
+        else
+
+            STAT_ = ready_
+
+        endif
+
+        if (present(STAT)) STAT = STAT_
+
+    end subroutine NETCDFWriteGridMappingWGS84
 
     !--------------------------------------------------------------------------    
 

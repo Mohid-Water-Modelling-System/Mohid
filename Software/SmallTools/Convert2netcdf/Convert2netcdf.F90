@@ -44,6 +44,40 @@
 ! NETCDF_DATE          : int           [-]                      !current year
 
 ! DEPTH_OFFSET         : real          [0.]                     !add_offset attribute for depth
+! WRITE_CRS            : bool          [1]                      !With HDF_READ_LATLON 1 and SIMPLE_GRID 1: writes the CF grid
+                                                                !mapping variable crs (WGS84, EPSG:4326) and grid_mapping="crs"
+                                                                !in the results, so that GIS software (e.g. QGIS) open the file
+                                                                !georeferenced. SIMPLE_GRID 1 (1D lat and lon axes) must only be
+                                                                !used with regular lat/lon grids
+!
+!Vertical coordinate -----------------------------------------------------------
+! HDF_VERT_VAR         : [char] ["VerticalZ/Vertical"]          !HDF dataset (in /Grid) with the depth of the cells faces
+! DEPTH_FROM_SURFACE   : bool          [0]                      !Without DEPTH_LAYERS: the depth coordinate is the horizontal
+                                                                !mean of the cells depth at the first instant, measured from
+                                                                !the model reference level (0) or from the free surface (1)
+! WRITE_DEPTH_4D       : bool          [0]                      !Without DEPTH_LAYERS: writes the variable z(lon,lat,depth,time)
+                                                                !with the depth of the cells centre at each instant (CF
+                                                                !auxiliary coordinate, m, positive down, reference given by
+                                                                !DEPTH_FROM_SURFACE). The 3D results get coordinates="lon lat z"
+! REMOVE_EMPTY_LAYERS  : bool          [1]                      !Layers without water points in the whole domain (e.g. bottom
+                                                                !layers below the deepest point) are not written. Ignored
+                                                                !with DEPTH_LAYERS, RESULTS_ARE_2D, OUTPUT_IS_2D or 2D mask
+! DEPTH_LAYERS         : real list     [-]                      !Output depths in m, positive downwards from the free surface
+                                                                !(max 100 values, from the surface to the bottom). Replaces
+                                                                !the model layers in the netcdf file
+! DEPTH_LAYERS_INTERPOL: bool          [1]                      !1 - 3D results are linearly interpolated, at each instant,
+                                                                !    to DEPTH_LAYERS using HDF_VERT_VAR. Above the centre of
+                                                                !    the surface (bottom) cell the surface (bottom) value is
+                                                                !    used; below the bottom the FillValue. The 3D mask is 1 if
+                                                                !    the depth is above the bottom in at least one instant
+                                                                !0 - no interpolation, DEPTH_LAYERS only replaces the depth
+                                                                !    of the model layers (number of values must be KUB)
+! DEPTH_LAYERS_CACHE   : bool          [1]                      !Keep the depths of all instants in memory so that
+                                                                !HDF_VERT_VAR is read once and not once per property
+                                                                !(extra memory ~ 4 bytes x IUB x JUB x KUB x instants).
+                                                                !Switched off automatically if there is not enough memory
+!-------------------------------------------------------------------------------
+!
 ! REFERENCE_TIME       : date    [2004 1 1 0 0 0]               !initial date for time dimension
 ! CONVERT_EVERYTHING   : bool          [1]                      !convert all info in HDF file or not
 
@@ -160,6 +194,19 @@ program Convert2netcdf
         character(len=StringLength), dimension(:), pointer  :: GroupsToConvert => null()
 
         real,   dimension(:,:,:), pointer                   :: Depth3DIN        => null()   
+        real,   dimension(:,:,:,:), pointer                 :: Depth4DIN        => null()
+        real,   dimension(:,:  ), pointer                   :: ColumnDepth2D    => null()
+        real,   dimension(:,:,:), pointer                   :: ColumnDepth3D    => null()
+        logical, dimension(:), pointer                      :: Depth4DINRead    => null()
+        integer, dimension(:,:,:), pointer                  :: WaterPoints3DIN  => null()
+        real,   dimension(:,:,:), pointer                   :: Float3DInterp    => null()
+        logical                                             :: DepthCacheON     = .true.
+        logical                                             :: RemoveEmptyLayers = .true.
+        logical                                             :: DepthFromSurface = .false.
+        logical                                             :: WriteDepth4D     = .false.
+        logical                                             :: Depth4DWritten   = .false.
+        logical                                             :: WriteCRS         = .true.
+        integer                                             :: KLBout           = 1
         real,   dimension(:), pointer                       :: DepthVector      => null()
         integer                                             :: DepthLayers      =  FillValueInt
         logical                                             :: DepthLayersON    = .false. 
@@ -717,6 +764,15 @@ program Convert2netcdf
                          default      = .true.,                                         & 
                          ClientModule = 'Convert2netcdf',                               &
                          STAT         = STAT_CALL)       
+
+            call GetData(Me%DepthCacheON,                                               &
+                         Me%ObjEnterData,iflag,                                         &
+                         SearchType   = FromFile,                                       &
+                         keyword      = 'DEPTH_LAYERS_CACHE',                           &
+                         default      = .true.,                                         &
+                         ClientModule = 'Convert2netcdf',                               &
+                         STAT         = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'ReadKeywords - Convert2netcdf - ERR465'
             
         else
             Me%DepthLayersON        = .false.
@@ -748,6 +804,42 @@ program Convert2netcdf
                      Default      = .false.,                                            &
                      STAT         = STAT_CALL)
         if (STAT_CALL /= SUCCESS_) stop 'ReadKeywords - Convert2netcdf - ERR490'
+
+        call GetData(Me%RemoveEmptyLayers,                                              &
+                     Me%ObjEnterData,iflag,                                             &
+                     SearchType   = FromFile,                                           &
+                     keyword      = 'REMOVE_EMPTY_LAYERS',                              &
+                     ClientModule = 'Convert2netcdf',                                   &
+                     Default      = .true.,                                             &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadKeywords - Convert2netcdf - ERR490.1'
+
+        call GetData(Me%DepthFromSurface,                                               &
+                     Me%ObjEnterData,iflag,                                             &
+                     SearchType   = FromFile,                                           &
+                     keyword      = 'DEPTH_FROM_SURFACE',                               &
+                     ClientModule = 'Convert2netcdf',                                   &
+                     Default      = .false.,                                            &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadKeywords - Convert2netcdf - ERR490.2'
+
+        call GetData(Me%WriteDepth4D,                                                   &
+                     Me%ObjEnterData,iflag,                                             &
+                     SearchType   = FromFile,                                           &
+                     keyword      = 'WRITE_DEPTH_4D',                                   &
+                     ClientModule = 'Convert2netcdf',                                   &
+                     Default      = .false.,                                            &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadKeywords - Convert2netcdf - ERR490.3'
+
+        call GetData(Me%WriteCRS,                                                       &
+                     Me%ObjEnterData,iflag,                                             &
+                     SearchType   = FromFile,                                           &
+                     keyword      = 'WRITE_CRS',                                        &
+                     ClientModule = 'Convert2netcdf',                                   &
+                     Default      = .true.,                                             &
+                     STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'ReadKeywords - Convert2netcdf - ERR490.4'
         
      
         call GetData(Me%ImposeGrid,                                                     &
@@ -922,6 +1014,14 @@ program Convert2netcdf
 
         call ReadWriteData
 
+        !Coordinate system (geographic coordinates are WGS84). Only with 1D lat and lon:
+        !GIS software (GDAL) ignores 2D lat and lon and would place the grid (in cell
+        !indexes) at a wrong position
+        if (Me%WriteCRS .and. Me%HDFFile%ReadLatLon .and. Me%SimpleGrid) then
+            call NETCDFWriteGridMappingWGS84(Me%NCDF_File%ObjNETCDF, STAT = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'ModifyConvert2netcdf - Convert2netcdf - ERR20'
+        endif
+
         call CloseFiles
 
     end subroutine ModifyConvert2netcdf
@@ -1015,7 +1115,7 @@ program Convert2netcdf
             if (STAT_CALL .NE. SUCCESS_) stop 'OpenNCDFFile - Convert2netcdf - ERR20'
         else
             call NETCDFSetDimensions(Me%NCDF_File%ObjNETCDF, int(Me%HDFFile%Size%IUB,4), int(Me%HDFFile%Size%JUB,4),&
-                                     int(Me%HDFFile%Size%KUB,4), SimpleGrid = Me%SimpleGrid, STAT = STAT_CALL)
+                                     int(Me%HDFFile%Size%KUB-Me%KLBout+1,4), SimpleGrid = Me%SimpleGrid, STAT = STAT_CALL)
             if (STAT_CALL .NE. SUCCESS_) stop 'OpenNCDFFile - Convert2netcdf - ERR30'
         endif        
         endif        
@@ -1090,6 +1190,7 @@ program Convert2netcdf
                     call WriteDepthLayers
                 else
                     call ReadWriteVertical
+                    if (Me%WriteDepth4D) call WriteDepth4D
                 endif                                        
             else
                 call WriteVerticalNullDepth
@@ -1161,10 +1262,13 @@ program Convert2netcdf
             allocate(Me%Float3DOut(1:dims(2), 1:dims(1), 1:Me%DepthLayers))        
             allocate(Me%Int3DOut  (1:dims(2), 1:dims(1), 1:Me%DepthLayers))
             allocate(Me%Depth3DIN (1:dims(1), 1:dims(2), 1:dims(3)))                    
+            allocate(Me%Float3DInterp(1:dims(1), 1:dims(2), 1:Me%DepthLayers))
+            allocate(Me%ColumnDepth2D(1:dims(1), 1:dims(2)))
         else
-            allocate(Me%Float3DOut(1:dims(2), 1:dims(1), 1:dims(3)))        
-            allocate(Me%Int3DOut  (1:dims(2), 1:dims(1), 1:dims(3)))            
-        endif            
+            call FindFirstWaterLayer(int(dims(1)), int(dims(2)), int(dims(3)))
+            allocate(Me%Float3DOut(1:dims(2), 1:dims(1), 1:dims(3)-Me%KLBout+1))
+            allocate(Me%Int3DOut  (1:dims(2), 1:dims(1), 1:dims(3)-Me%KLBout+1))
+        endif
 
         Me%Int2DIn    = null_int
         Me%Int3DIn    = null_int  
@@ -1192,6 +1296,51 @@ program Convert2netcdf
         write(*,*)
 
     end subroutine ReadSetDimensions
+
+    !--------------------------------------------------------------------------
+
+    subroutine FindFirstWaterLayer(IUB, JUB, KUB)
+
+        !Arguments-------------------------------------------------------------
+        integer                                     :: IUB, JUB, KUB
+
+        !Local-----------------------------------------------------------------
+        integer                                     :: STAT_CALL, k
+
+        !Begin-----------------------------------------------------------------
+
+        Me%KLBout = 1
+
+        !With DEPTH_LAYERS the number of output layers is DepthLayers
+        if (.not. Me%RemoveEmptyLayers .or. .not. Me%HDFFile%HdfMaskIs3D .or.           &
+            Me%HDFFile%OutputIs2D .or. Me%HDFFile%ResultsAre2D .or. Me%DepthLayersON) return
+
+        call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = IUB,                      &
+                                               JLB = 1, JUB = JUB,                      &
+                                               KLB = 1, KUB = KUB,                      &
+                                               STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'FindFirstWaterLayer - Convert2netcdf - ERR10'
+
+        call HDF5ReadData(HDF5ID       = Me%HDFFile%ObjHDF5,                            &
+                          GroupName    = Me%HDFFile%SizeGroup,                          &
+                          Name         = trim(Me%HDFFile%HdfMask),                      &
+                          Array3D      = Me%Int3DIn,                                    &
+                          STAT         = STAT_CALL)
+        if (STAT_CALL /= SUCCESS_) stop 'FindFirstWaterLayer - Convert2netcdf - ERR20'
+
+        !Layers below the deepest water point are not written
+        do k = 1, KUB
+            if (any(Me%Int3DIn(1:IUB, 1:JUB, k) == WaterPoint)) then
+                Me%KLBout = k
+                exit
+            endif
+        enddo
+
+        if (Me%KLBout > 1) then
+            write(*,*) 'Layers without water points not written : 1 to ', Me%KLBout - 1
+        endif
+
+    end subroutine FindFirstWaterLayer
 
     !--------------------------------------------------------------------------
 
@@ -1412,39 +1561,93 @@ program Convert2netcdf
     !--------------------------------------------------------------------------
 
     subroutine ReadDepthIn3D(OutputNumber)
-    
-        !Arguments-------------------------------------------------------------    
+
+        !Arguments-------------------------------------------------------------
         integer                             :: OutputNumber
 
         !Local-----------------------------------------------------------------
-        integer                             :: STAT_CALL, i, j, k, KUBin
+        integer                             :: STAT_CALL, i, j, k, KUBin, IUB, JUB
         real,    dimension(:,:,:), pointer  :: Vert3D
-        integer, dimension(:,:,:), pointer  :: WaterPoints3D
         character(len=StringLength)         :: PointsVar
+        logical                             :: UseCache
+        real                                :: Surface
 
         !Begin-----------------------------------------------------------------
 
-        write(*,*)"Reading and writing Vertical Coordinate..."
-        
+        IUB     =  Me%HDFFile%Size%IUB
+        JUB     =  Me%HDFFile%Size%JUB
         KUBin   =  Me%HDFFile%Size%KUB
 
-        !Same as SZZ
-        allocate(Vert3D      (1:Me%HDFFile%Size%IUB, &
-                              1:Me%HDFFile%Size%JUB, &
-                              1:KUBin+1))
+        !The land mask does not vary in time - it is read only once
+        if (.not. associated(Me%WaterPoints3DIN)) then
 
-        allocate(WaterPoints3D (1:Me%HDFFile%Size%IUB, &
-                                1:Me%HDFFile%Size%JUB, &
-                                1:KUBin))
-                                
-            !Read VerticalZ code
-        call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = Me%HDFFile%Size%IUB, &
-                                               JLB = 1, JUB = Me%HDFFile%Size%JUB, &
-                                               KLB = 1, KUB = KUBin+1,             &
+            allocate(Me%WaterPoints3DIN (1:IUB, 1:JUB, 1:KUBin))
+
+            !Read Waterpoints code
+            call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = IUB,                  &
+                                                   JLB = 1, JUB = JUB,                  &
+                                                   KLB = 1, KUB = KUBin,                &
+                                                   STAT         = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'ReadDepthIn3D - Convert2netcdf - ERR30'
+
+            PointsVar = "WaterPoints3D"
+
+            !Get the land mask
+            call HDF5ReadData(HDF5ID       = Me%HDFFile%ObjHDF5,            &
+                              GroupName    = "/Grid",                       &
+                              Name         = trim(PointsVar),               &
+                              Array3D      = Me%WaterPoints3DIN,            &
+                              STAT         = STAT_CALL)
+            if (STAT_CALL /= SUCCESS_) stop 'ReadDepthIn3D - Convert2netcdf - ERR40'
+
+        endif
+
+        !The depths of each instant are kept in memory so that VerticalZ is read
+        !only once and not once per property
+        UseCache = Me%DepthCacheON .and. OutputNumber >= 1 .and.                        &
+                   OutputNumber <= Me%HDFFile%nInstants
+
+        if (UseCache .and. .not. associated(Me%Depth4DIN)) then
+
+            allocate(Me%Depth4DIN(1:IUB, 1:JUB, 1:KUBin, 1:Me%HDFFile%nInstants), STAT = STAT_CALL)
+            if (STAT_CALL == 0) then
+                allocate(Me%ColumnDepth3D(1:IUB, 1:JUB, 1:Me%HDFFile%nInstants), STAT = STAT_CALL)
+                if (STAT_CALL /= 0) deallocate(Me%Depth4DIN)
+            endif
+
+            if (STAT_CALL /= 0) then
+                write(*,*) 'Not enough memory to keep VerticalZ of all instants in memory.'
+                write(*,*) 'VerticalZ will be read once per property (slower).'
+                nullify(Me%Depth4DIN)
+                Me%DepthCacheON = .false.
+                UseCache        = .false.
+            else
+                allocate(Me%Depth4DINRead(1:Me%HDFFile%nInstants))
+                Me%Depth4DINRead(:) = .false.
+            endif
+
+        endif
+
+        if (UseCache) then
+            if (Me%Depth4DINRead(OutputNumber)) then
+                Me%Depth3DIN    (1:IUB, 1:JUB, 1:KUBin) = Me%Depth4DIN    (1:IUB, 1:JUB, 1:KUBin, OutputNumber)
+                Me%ColumnDepth2D(1:IUB, 1:JUB)          = Me%ColumnDepth3D(1:IUB, 1:JUB, OutputNumber)
+                return
+            endif
+        endif
+
+        write(*,*)"Reading Vertical Coordinate - instant ", OutputNumber
+
+        !Same as SZZ
+        allocate(Vert3D      (1:IUB, 1:JUB, 1:KUBin+1))
+
+        !Read VerticalZ code
+        call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = IUB,                      &
+                                               JLB = 1, JUB = JUB,                      &
+                                               KLB = 1, KUB = KUBin+1,                  &
                                                STAT         = STAT_CALL)
         if (STAT_CALL /= SUCCESS_) stop 'ReadDepthIn3D - Convert2netcdf - ERR10'
 
-        !The first time instant is considered only.
         call HDF5ReadData(HDF5ID       = Me%HDFFile%ObjHDF5,            &
                           GroupName    = "/Grid",                       &
                           Name         = trim(Me%HDFFile%VertVar),      &
@@ -1452,54 +1655,55 @@ program Convert2netcdf
                           OutputNumber = OutputNumber,                  &
                           STAT         = STAT_CALL)
         if (STAT_CALL /= SUCCESS_) stop 'ReadDepthIn3D - Convert2netcdf - ERR20'
-                
-        !Read Waterpoints code
-        call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = Me%HDFFile%Size%IUB, &
-                                               JLB = 1, JUB = Me%HDFFile%Size%JUB, &
-                                               KLB = 1, KUB = KUBin,               &
-                                               STAT         = STAT_CALL)
-        if (STAT_CALL /= SUCCESS_) stop 'ReadDepthIn3D - Convert2netcdf - ERR30'
 
-        PointsVar = "WaterPoints3D"
+        !Depth3DIN     - depth of the cell centre (mean of top and bottom faces) measured from the free surface
+        !ColumnDepth2D - depth of the bottom face of the lowest water cell measured from the free surface
 
-        !Get the land mask
-        call HDF5ReadData(HDF5ID       = Me%HDFFile%ObjHDF5,            &
-                          GroupName    = "/Grid",                       &
-                          Name         = trim(PointsVar),               &
-                          Array3D      = WaterPoints3D,                 &
-                          STAT         = STAT_CALL)
-        if (STAT_CALL /= SUCCESS_) stop 'ReadDepthIn3D - Convert2netcdf - ERR40'
+        Me%Depth3DIN    (1:IUB, 1:JUB, 1:KUBin) = FillValueReal
+        Me%ColumnDepth2D(1:IUB, 1:JUB)          = FillValueReal
 
+        do j = 1, JUB
+        do i = 1, IUB
 
-            !Returns the mean depth of the cell's top and down faces in a cartesian referential
-
-        do k = 1, KUBin
-
-            do j = 1, Me%HDFFile%Size%JUB
-            do i = 1, Me%HDFFile%Size%IUB
-            
-                Me%Depth3DIN(i,j,k) = FillValueReal
-                
-                if(WaterPoints3D(i, j, k) == Waterpoint)then
-                    if(Vert3D(i, j, k) > FillValueReal/2. .and. Vert3D(i,j,k+1) > FillValueReal/2.)then
-                        Me%Depth3DIN(i,j,k) = (Vert3D(i, j, k) + Vert3D(i, j, k+1)) / 2.
-                    endif
+            !Free surface = top face of the uppermost water cell
+            Surface = FillValueReal
+            do k = KUBin, 1, -1
+                if (Me%WaterPoints3DIN(i, j, k) == Waterpoint) then
+                    if (Vert3D(i, j, k+1) > FillValueReal/2.) Surface = Vert3D(i, j, k+1)
+                    exit
                 endif
-                
             enddo
-            enddo
-        
-        enddo            
 
-        deallocate(WaterPoints3D)
-        nullify   (WaterPoints3D)
+            if (Surface > FillValueReal/2.) then
+
+                do k = 1, KUBin
+                    if(Me%WaterPoints3DIN(i, j, k) == Waterpoint)then
+                        if(Vert3D(i, j, k) > FillValueReal/2. .and. Vert3D(i,j,k+1) > FillValueReal/2.)then
+
+                            Me%Depth3DIN(i,j,k) = (Vert3D(i, j, k) + Vert3D(i, j, k+1)) / 2. - Surface
+
+                            !Lowest water cell
+                            if (Me%ColumnDepth2D(i,j) < FillValueReal/2.) then
+                                Me%ColumnDepth2D(i,j) = Vert3D(i, j, k) - Surface
+                            endif
+
+                        endif
+                    endif
+                enddo
+
+            endif
+
+        enddo
+        enddo
 
         deallocate(Vert3D)
         nullify   (Vert3D)
 
-
-        write(*,*)"Done!"
-        write(*,*)
+        if (UseCache) then
+            Me%Depth4DIN    (1:IUB, 1:JUB, 1:KUBin, OutputNumber) = Me%Depth3DIN    (1:IUB, 1:JUB, 1:KUBin)
+            Me%ColumnDepth3D(1:IUB, 1:JUB, OutputNumber)          = Me%ColumnDepth2D(1:IUB, 1:JUB)
+            Me%Depth4DINRead(OutputNumber) = .true.
+        endif
 
     end subroutine ReadDepthIn3D
 
@@ -1563,9 +1767,11 @@ program Convert2netcdf
         !Local-----------------------------------------------------------------
         integer                             :: STAT_CALL, i, j, k, kk
         real, dimension(:  ), pointer       :: Vert1D, Vert1DStag
+        real, dimension(:  ), pointer       :: Vert1DOut, Vert1DStagOut
         real, dimension(:,:,:), pointer     :: Vert3D
         integer, dimension(:,:,:),pointer   :: WaterPoints3D
-        real                                :: Vert, area
+        real(8)                             :: Vert, area
+        real                                :: Surface
         character(len=StringLength)         :: PointsVar
 
 
@@ -1622,17 +1828,44 @@ program Convert2netcdf
                           STAT         = STAT_CALL)
         if (STAT_CALL .NE. SUCCESS_) stop 'ReadWriteVertical - Convert2netcdf - ERR04'
 
+        !Faces depth measured from the free surface (top face of the uppermost water cell)
+        if (Me%DepthFromSurface .and. .not. Me%HDFFile%Sigma) then
+
+            do j = 1, Me%HDFFile%Size%JUB
+            do i = 1, Me%HDFFile%Size%IUB
+
+                Surface = FillValueReal
+                do k = Me%HDFFile%Size%KUB, 1, -1
+                    if (WaterPoints3D(i, j, k) == Waterpoint) then
+                        if (Vert3D(i, j, k+1) > FillValueReal/2.) Surface = Vert3D(i, j, k+1)
+                        exit
+                    endif
+                enddo
+
+                if (Surface > FillValueReal/2.) then
+                    do k = 1, Me%HDFFile%Size%KUB+1
+                        if (Vert3D(i, j, k) > FillValueReal/2.) then
+                            Vert3D(i, j, k) = Vert3D(i, j, k) - Surface
+                        endif
+                    enddo
+                endif
+
+            enddo
+            enddo
+
+        endif
+
         !Is it a sigma vertical coordinate ?
         if (Me%HDFFile%Sigma) then
             
             !Returns the depth of the cell's bottom face in a sigma referential i.e. [0 1]
             do i = 1, Me%HDFFile%Size%KUB
-                Vert1D(i) = i/Me%HDFFile%Size%KUB - 0.5  !assuming constant spacing
+                Vert1D(i) = (real(i) - 0.5) / real(Me%HDFFile%Size%KUB)  !cell centre, assuming constant spacing
             enddo
 
             !Returns the depth of the cell's bottom face in a sigma referential i.e. [0 1]
             do i = 0, Me%HDFFile%Size%KUB
-                Vert1DStag(i+1) = i/Me%HDFFile%Size%KUB  !assuming constant spacing
+                Vert1DStag(i+1) = real(i) / real(Me%HDFFile%Size%KUB)  !assuming constant spacing
             enddo
 
         !No? Then it must be a z-vertical coordinate.
@@ -1657,7 +1890,7 @@ program Convert2netcdf
                 enddo
             
                 if(area > 0.)then
-                    Vert1D(k) = Vert / area * 0.5
+                    Vert1D(k) = real(Vert / area * 0.5d0)
                 else
                     Vert1D(k) = maxval(Vert3D)
                 endif
@@ -1686,7 +1919,7 @@ program Convert2netcdf
                 enddo
             
                 if(area > 0.)then
-                    Vert1DStag(k) = Vert / area 
+                    Vert1DStag(k) = real(Vert / area)
                 else
                     Vert1DStag(k) = maxval(Vert3D)
                 endif
@@ -1695,8 +1928,12 @@ program Convert2netcdf
        
         endif
 
+        !Layers without water points (KLB to KLBout-1) are not written
+        Vert1DOut     => Vert1D    (Me%KLBout:Me%HDFFile%Size%KUB)
+        Vert1DStagOut => Vert1DStag(Me%KLBout:Me%HDFFile%Size%KUB+1)
+
         call NETCDFWriteVert(NCDFID           = Me%NCDF_File%ObjNETCDF,                 &
-                             Vert             = Vert1D,                                 &
+                             Vert             = Vert1DOut,                              &
                              VertCoordinate   = Me%HDFFile%Sigma,                       &
                              SimpleGrid       = Me%SimpleGrid,                          &
                              OffSet           = Me%DepthAddOffSet,                      &
@@ -1706,7 +1943,7 @@ program Convert2netcdf
         if (.not.Me%SimpleGrid) then        
         
         call NETCDFWriteVertStag(NCDFID         = Me%NCDF_File%ObjNETCDF,               &
-                                 VertStag       = Vert1DStag,                           &
+                                 VertStag       = Vert1DStagOut,                           &
                                  STAT           = STAT_CALL)
         endif
 
@@ -1718,14 +1955,146 @@ program Convert2netcdf
 
         deallocate(Vert1D)
         nullify   (Vert1D)
-        
+
         deallocate(Vert1DStag)
-        nullify   (Vert1DStag)        
+        nullify   (Vert1DStag)
+        nullify   (Vert1DOut, Vert1DStagOut)
 
         write(*,*)"Done!"
         write(*,*)
 
     end subroutine ReadWriteVertical
+
+    !--------------------------------------------------------------------------
+
+    !Writes z(lon,lat,depth,time) - the depth of the cells centre at each instant.
+    !It is a CF auxiliary coordinate of the 3D results (coordinates = "lon lat z")
+    subroutine WriteDepth4D
+
+        !Local-----------------------------------------------------------------
+        integer                             :: STAT_CALL, i, j, k, instant
+        integer                             :: IUB, JUB, KUB
+        real, dimension(:,:,:), pointer     :: Vert3D
+        integer, dimension(:,:,:),pointer   :: WaterPoints3D
+        real                                :: Surface, MinValue, MaxValue
+
+        !Begin-----------------------------------------------------------------
+
+        write(*,*)"Writing the depth of the cells at each instant (z)..."
+
+        IUB = Me%HDFFile%Size%IUB
+        JUB = Me%HDFFile%Size%JUB
+        KUB = Me%HDFFile%Size%KUB
+
+        allocate(Vert3D       (1:IUB, 1:JUB, 1:KUB+1))
+        allocate(WaterPoints3D(1:IUB, 1:JUB, 1:KUB  ))
+
+        call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = IUB,                      &
+                                               JLB = 1, JUB = JUB,                      &
+                                               KLB = 1, KUB = KUB,                      &
+                                               STAT         = STAT_CALL)
+        if (STAT_CALL .NE. SUCCESS_) stop 'WriteDepth4D - Convert2netcdf - ERR10'
+
+        call HDF5ReadData(HDF5ID       = Me%HDFFile%ObjHDF5,                            &
+                          GroupName    = "/Grid",                                       &
+                          Name         = "WaterPoints3D",                               &
+                          Array3D      = WaterPoints3D,                                 &
+                          STAT         = STAT_CALL)
+        if (STAT_CALL .NE. SUCCESS_) stop 'WriteDepth4D - Convert2netcdf - ERR20'
+
+        do instant = 1, Me%HDFFile%nInstants
+
+            call HDF5SetLimits(Me%HDFFile%ObjHDF5, ILB = 1, IUB = IUB,                  &
+                                                   JLB = 1, JUB = JUB,                  &
+                                                   KLB = 1, KUB = KUB+1,                &
+                                                   STAT         = STAT_CALL)
+            if (STAT_CALL .NE. SUCCESS_) stop 'WriteDepth4D - Convert2netcdf - ERR30'
+
+            call HDF5ReadData(HDF5ID       = Me%HDFFile%ObjHDF5,                        &
+                              GroupName    = "/Grid",                                   &
+                              Name         = trim(Me%HDFFile%VertVar),                  &
+                              Array3D      = Vert3D,                                    &
+                              OutputNumber = instant,                                   &
+                              STAT         = STAT_CALL)
+            if (STAT_CALL .NE. SUCCESS_) stop 'WriteDepth4D - Convert2netcdf - ERR40'
+
+            Me%Float3DOut(:,:,:) = FillValueReal
+
+            MinValue = - FillValueReal
+            MaxValue =   FillValueReal
+
+            do j = 1, JUB
+            do i = 1, IUB
+
+                !Free surface = top face of the uppermost water cell
+                Surface = 0.
+                if (Me%DepthFromSurface) then
+                    Surface = FillValueReal
+                    do k = KUB, 1, -1
+                        if (WaterPoints3D(i, j, k) == Waterpoint) then
+                            if (Vert3D(i, j, k+1) > FillValueReal/2.) Surface = Vert3D(i, j, k+1)
+                            exit
+                        endif
+                    enddo
+                    if (Surface < FillValueReal/2.) cycle
+                endif
+
+                !Layers without water points (KLB to KLBout-1) are not written
+                do k = Me%KLBout, KUB
+                    if (WaterPoints3D(i, j, k) == Waterpoint) then
+                        if (Vert3D(i, j, k) > FillValueReal/2. .and. Vert3D(i, j, k+1) > FillValueReal/2.) then
+                            Me%Float3DOut(j, i, k-Me%KLBout+1) = (Vert3D(i, j, k) + Vert3D(i, j, k+1)) / 2. - Surface
+                            MinValue = min(MinValue, Me%Float3DOut(j, i, k-Me%KLBout+1))
+                            MaxValue = max(MaxValue, Me%Float3DOut(j, i, k-Me%KLBout+1))
+                        endif
+                    endif
+                enddo
+
+            enddo
+            enddo
+
+            if (Me%HDFFile%nInstants > 1) then
+
+                call NETCDFWriteData (NCDFID        = Me%NCDF_File%ObjNETCDF,           &
+                                      Name          = "z",                              &
+                                      LongName      = "depth of the cells centre",      &
+                                      StandardName  = "depth",                          &
+                                      Units         = "m",                              &
+                                      Positive      = "down",                           &
+                                      MinValue      = MinValue,                         &
+                                      MaxValue      = MaxValue,                         &
+                                      OutputNumber  = instant,                          &
+                                      Array3D       = Me%Float3DOut,                    &
+                                      STAT          = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'WriteDepth4D - Convert2netcdf - ERR50'
+
+            else
+
+                call NETCDFWriteData (NCDFID        = Me%NCDF_File%ObjNETCDF,           &
+                                      Name          = "z",                              &
+                                      LongName      = "depth of the cells centre",      &
+                                      StandardName  = "depth",                          &
+                                      Units         = "m",                              &
+                                      Positive      = "down",                           &
+                                      MinValue      = MinValue,                         &
+                                      MaxValue      = MaxValue,                         &
+                                      Array3D       = Me%Float3DOut,                    &
+                                      STAT          = STAT_CALL)
+                if (STAT_CALL /= SUCCESS_) stop 'WriteDepth4D - Convert2netcdf - ERR60'
+
+            endif
+
+        enddo
+
+        deallocate(Vert3D, WaterPoints3D)
+        nullify   (Vert3D, WaterPoints3D)
+
+        Me%Depth4DWritten = .true.
+
+        write(*,*)"Done!"
+        write(*,*)
+
+    end subroutine WriteDepth4D
 
     !--------------------------------------------------------------------------
     subroutine WriteVerticalNullDepth
@@ -1841,7 +2210,7 @@ program Convert2netcdf
         !Local-----------------------------------------------------------------
         character(len=StringLength)         :: NCDFName, LongName, StandardName, Units
         real                                :: MinValue, MaxValue, ValidMin, ValidMax, MissingValue
-        integer                             :: STAT_CALL, i, j, k, KUB, kfloor, instant
+        integer                             :: STAT_CALL, i, j, k, KUB, instant
         integer, dimension(:,:,:), pointer  :: aux3DHolder
         !Begin-----------------------------------------------------------------
 
@@ -1904,37 +2273,13 @@ program Convert2netcdf
                 
                     if (Me%DepthLayersON .and. Me%DepthInterpol) then
                     
-                        call ReadDepthIn3D(1)
-                    
-                        do i=1,Me%HDFFile%Size%IUB
-                        do j=1,Me%HDFFile%Size%JUB
-
-                            kfloor = FillValueInt
-                            do k=1,Me%HDFFile%Size%KUB                                        
-                                if (Me%Depth3DIN(i,j,k) > HalfFillValueReal) then
-                                    kfloor = k
-                                    exit
-                                endif                                    
-                            enddo                                    
-                            
-                            Me%Int3DOut(j,i,:)=0
-                            
-                            if (kfloor > FillValueInt) then
-                            
-                                do k=1,Me%DepthLayers
-                                    if (Me%DepthVector(k) < Me%Depth3DIN(i,j,kfloor)) then
-                                        Me%Int3DOut(j,i,k) = 1
-                                    endif                                        
-                                enddo
-                            endif                                
-                        enddo                
-                        enddo
+                        call ComputeDepthLayersMask
                         
                     else                        
                         do i=1,Me%HDFFile%Size%IUB
                         do j=1,Me%HDFFile%Size%JUB
-                        do k=1,Me%HDFFile%Size%KUB                
-                            Me%Int3DOut(j,i,k) = Me%Int3DIn(i,j,k)
+                        do k=Me%KLBout,Me%HDFFile%Size%KUB                
+                            Me%Int3DOut(j,i,k-Me%KLBout+1) = Me%Int3DIn(i,j,k)
                         enddo
                         enddo                
                         enddo                    
@@ -2038,6 +2383,39 @@ program Convert2netcdf
         write(*,*)
 
     end subroutine ReadMask
+
+    !--------------------------------------------------------------------------
+
+    subroutine ComputeDepthLayersMask
+
+        !Local-----------------------------------------------------------------
+        integer                             :: i, j, k, instant
+
+        !Begin-----------------------------------------------------------------
+
+        Me%Int3DOut(:,:,:) = 0
+
+        !The mask has no time dimension: a depth layer is a water point
+        !if it is above the bottom in at least one instant
+        do instant = 1, Me%HDFFile%nInstants
+
+            call ReadDepthIn3D(instant)
+
+            do i=1,Me%HDFFile%Size%IUB
+            do j=1,Me%HDFFile%Size%JUB
+                if (Me%ColumnDepth2D(i,j) > HalfFillValueReal) then
+                    do k=1,Me%DepthLayers
+                        if (Me%DepthVector(k) < Me%ColumnDepth2D(i,j)) then
+                            Me%Int3DOut(j,i,k) = 1
+                        endif
+                    enddo
+                endif
+            enddo
+            enddo
+
+        enddo
+
+    end subroutine ComputeDepthLayersMask
 
     !--------------------------------------------------------------------------
 
@@ -2166,13 +2544,18 @@ program Convert2netcdf
                                               STAT         = STAT_CALL)
                             if (STAT_CALL .NE. SUCCESS_) stop 'ReadMask - Convert2netcdf - ERR08'
                             
-                            do i=ILB, IUB
-                            do j=JLB, JUB
-                            do k=KLB, KUB
-                                Me%Int3DOut(j,i,k) = Me%Int3DIn(i,j,k)
-                            enddo                
-                            enddo                            
-                            enddo
+                            if (Me%DepthLayersON .and. Me%DepthInterpol) then
+                                !Int3DOut has DepthLayers levels and not KUB
+                                call ComputeDepthLayersMask
+                            else
+                                do i=ILB, IUB
+                                do j=JLB, JUB
+                                do k=Me%KLBout, KUB
+                                    Me%Int3DOut(j,i,k-Me%KLBout+1) = Me%Int3DIn(i,j,k)
+                                enddo                
+                                enddo                            
+                                enddo
+                            endif
 
                             call BuildAttributes(obj_name, NCDFName, LongName, StandardName, &
                                                            Units, ValidMin, ValidMax,        &
@@ -2256,7 +2639,7 @@ program Convert2netcdf
         if (Me%DepthLayersON) then
             KUBout = Me%DepthLayers   
         else
-            KUBout = Me%HDFFile%Size%KUB
+            KUBout = Me%HDFFile%Size%KUB - Me%KLBout + 1
         endif          
         
 
@@ -3028,8 +3411,9 @@ if1:   if(present(Int2D) .or. present(Int3D))then
         integer                                     :: ILB, IUB, JLB, JUB, KLB, KUB
         character(len=StringLength)                 :: Name, NCDFName, LongName, StandardName, Units
         real                                        :: MinValue, MaxValue, ValidMin, ValidMax, MissingValue
-        integer                                     :: i, j, k, KUBout, kfloor
+        integer                                     :: i, j, k, KUBout, kfloor, kb, Ndepths
         real                                        :: DecimalPlaces, Z
+        character(len=StringLength)                 :: Coordinates3D
         real(8),    dimension(:    ), pointer       :: Depth1D, Matrix1D
         real(4),    dimension(:,:  ), pointer       :: Aux2D_R4
         real(4),    dimension(:,:,:), pointer       :: Aux3D_R4        
@@ -3294,51 +3678,67 @@ if1:   if(present(Int2D) .or. present(Int3D))then
                     if (Me%DepthLayersON) then
                         KUBout = Me%DepthLayers   
                     else
-                        KUBout = Me%HDFFile%Size%KUB
+                        KUBout = Me%HDFFile%Size%KUB - Me%KLBout + 1
                     endif                     
                     
 
                     if (Me%DepthLayersON  .and. Me%DepthInterpol) then                       
                     
                         call ReadDepthIn3D(item)
-                        
+
                         allocate(Depth1D (Me%HDFFile%Size%KLB:Me%HDFFile%Size%KUB))
                         allocate(Matrix1D(Me%HDFFile%Size%KLB:Me%HDFFile%Size%KUB))
-                                            
-                        do i=1,Me%HDFFile%Size%IUB
+
+                        Me%Float3DInterp(:,:,:) = FillValueReal
+
+                        !j-i loop order follows the memory layout of the input matrices
                         do j=1,Me%HDFFile%Size%JUB
+                        do i=1,Me%HDFFile%Size%IUB
 
                             kfloor = FillValueInt
-                            
-                            do k=1,Me%HDFFile%Size%KUB                                        
+
+                            do k=1,Me%HDFFile%Size%KUB
                                 if (Me%Depth3DIN(i,j,k) > HalfFillValueReal) then
                                     kfloor = k
                                     exit
-                                endif                                    
-                            enddo                                    
-                            
-                            Me%Float3DOut(j,i,:) = FillValueReal
-                            
+                                endif
+                            enddo
+
                             if (kfloor > FillValueInt) then
-                                
-                                !Depth = distance to surface
-                                Depth1D (kfloor:Me%HDFFile%Size%KUB) = Me%Depth3DIN(i,j,kfloor:Me%HDFFile%Size%KUB)- Me%Depth3DIN(i,j,Me%HDFFile%Size%KUB)
+
+                                !Depth = distance to the free surface
+                                Depth1D (kfloor:Me%HDFFile%Size%KUB) = Me%Depth3DIN(i,j,kfloor:Me%HDFFile%Size%KUB)
                                 Matrix1D(kfloor:Me%HDFFile%Size%KUB) = Me%Float3DIn(i,j,kfloor:Me%HDFFile%Size%KUB)
-                                
+
+                                !Lowest layer of the monotonic part of the profile - does not depend on Z
+                                do kb = Me%HDFFile%Size%KUB, kfloor+1, -1
+                                    if (Depth1D(kb-1) < Depth1D(kb)) exit
+                                enddo
+
+                                Ndepths = Me%HDFFile%Size%KUB - kb + 1
+
                                 do k=1,Me%DepthLayers
                                     Z = Me%DepthVector(k)
-                                    if (Z < Me%Depth3DIN(i,j,kfloor)) then
-                                        Me%Float3DOut(j,i,k) = ValueAtDepthZ(Z       = Z,            &
-                                                                             KLB     = kfloor,       &
-                                                                             KUB     = Me%HDFFile%Size%KUB, &
-                                                                             Depth1D = Depth1D,      &
-                                                                             Matrix1D= Matrix1D)
-                                    endif                                        
+                                    !Above the bottom
+                                    if (Z < Me%ColumnDepth2D(i,j)) then
+                                        Me%Float3DInterp(i,j,k) = InterpolateProfileR8(dble(Z), Ndepths,                         &
+                                                                                       Depth1D (kb:Me%HDFFile%Size%KUB), &
+                                                                                       Matrix1D(kb:Me%HDFFile%Size%KUB))
+                                    endif
                                 enddo
-                            endif                                
-                        enddo                
+                            endif
                         enddo
-                        
+                        enddo
+
+                        !Output layout is (j,i,k)
+                        do k=1,Me%DepthLayers
+                        do i=1,Me%HDFFile%Size%IUB
+                        do j=1,Me%HDFFile%Size%JUB
+                            Me%Float3DOut(j,i,k) = Me%Float3DInterp(i,j,k)
+                        enddo
+                        enddo
+                        enddo
+
                         deallocate(Depth1D )
                         deallocate(Matrix1D)
                         
@@ -3348,11 +3748,11 @@ if1:   if(present(Int2D) .or. present(Int3D))then
                         if (Me%HDFFile%HdfMaskVariesInTime) then
                             do i=1,Me%HDFFile%Size%IUB
                             do j=1,Me%HDFFile%Size%JUB
-                            do k=1,Me%HDFFile%Size%KUB                
+                            do k=Me%KLBout,Me%HDFFile%Size%KUB                
                                 if (Me%OpenPoints(i, j, k, item) == 1) then                                                              
-                                    Me%Float3DOut(j,i,k) = Me%Float3DIn(i, j, k)
+                                    Me%Float3DOut(j,i,k-Me%KLBout+1) = Me%Float3DIn(i, j, k)
                                 else
-                                    Me%Float3DOut(j,i,k) = FillValueReal
+                                    Me%Float3DOut(j,i,k-Me%KLBout+1) = FillValueReal
                                 endif                                    
                             enddo
                             enddo
@@ -3360,11 +3760,11 @@ if1:   if(present(Int2D) .or. present(Int3D))then
                         else
                             do i=1,Me%HDFFile%Size%IUB
                             do j=1,Me%HDFFile%Size%JUB
-                            do k=1,Me%HDFFile%Size%KUB                
+                            do k=Me%KLBout,Me%HDFFile%Size%KUB                
                                 if (Me%Float3DIn(i, j, k) /= FillValueReal) then                                                              
-                                    Me%Float3DOut(j,i,k) = Me%Float3DIn(i, j, k)
+                                    Me%Float3DOut(j,i,k-Me%KLBout+1) = Me%Float3DIn(i, j, k)
                                 else
-                                    Me%Float3DOut(j,i,k) = FillValueReal
+                                    Me%Float3DOut(j,i,k-Me%KLBout+1) = FillValueReal
                                 endif                                    
                             enddo
                             enddo
@@ -3392,6 +3792,12 @@ if1:   if(present(Int2D) .or. present(Int3D))then
 
                     endif
 
+                    if (Me%Depth4DWritten) then
+                        Coordinates3D = "lon lat z"
+                    else
+                        Coordinates3D = "lon lat"
+                    endif
+
                     call BuildAttributes(Name, NCDFName, LongName, StandardName, &
                                                Units, ValidMin, ValidMax,        &
                                                MinValue, MaxValue, MissingValue, &
@@ -3413,6 +3819,7 @@ if1:   if(present(Int2D) .or. present(Int3D))then
                                               MissingValue  = MissingValue,             &
                                               OutputNumber  = item,                     &
                                               Array3D       = Me%Float3DOut,            &
+                                              coordinates   = trim(Coordinates3D),      &
                                               STAT          = STAT_CALL)
                         if (STAT_CALL /= SUCCESS_) then
                             stop 'ReadDataSet - Convert2netcdf - ERR110'
@@ -3431,6 +3838,7 @@ if1:   if(present(Int2D) .or. present(Int3D))then
                                               MaxValue      = MaxValue,                 &
                                               MissingValue  = MissingValue,             &
                                               Array3D       = Me%Float3DOut,            &
+                                              coordinates   = trim(Coordinates3D),      &
                                               STAT          = STAT_CALL)
                         if (STAT_CALL /= SUCCESS_) then
                             stop 'ReadDataSet - Convert2netcdf - ERR120'
@@ -3449,32 +3857,6 @@ if1:   if(present(Int2D) .or. present(Int3D))then
     end subroutine ReadDataSet
 
     !--------------------------------------------------------------------------
-    
-    real(8) function ValueAtDepthZ(Z, KLB, KUB, Depth1D, Matrix1D)
-    
-        !Arguments-------------------------------------------------------------
-        real(8), dimension(:), pointer :: Depth1D, Matrix1D
-        real                           :: Z
-        integer                        :: KLB, KUB
-
-        !Local-----------------------------------------------------------------        
-        integer     ::kb, Ndepths, k
-
-        !Begin-----------------------------------------------------------------            
-
-        do k = KUB,KLB+1,-1
-            if (Depth1D (k-1)<Depth1D (k)) exit
-        enddo
-        
-        kb = k
-        
-        Ndepths       = KUB - kb + 1
-
-        ValueAtDepthZ = InterpolateProfileR8(dble(Z), Ndepths, Depth1D (kb:KUB), Matrix1D(kb:KUB))
-        
-    end function ValueAtDepthZ
-
-    !--------------------------------------------------------------------------        
     
     subroutine CheckAndCorrectVarName(obj_name, Name)
 
